@@ -10,6 +10,8 @@
 #include "memory/arena.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 
 #include "logging/logging.h"
 #include "port/malloc.h"
@@ -95,6 +97,13 @@ char* Arena::AllocateFallback(size_t bytes, bool aligned) {
 char* Arena::AllocateFromHugePage(size_t bytes) {
   MemMapping mm = MemMapping::AllocateHuge(bytes);
   auto addr = static_cast<char*>(mm.Get());
+  if (!addr) {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) {
+      fprintf(stderr, "[arena] huge page allocation failed: %zu bytes\n",
+              bytes);
+    }
+  }
   if (addr) {
     huge_blocks_.push_back(std::move(mm));
     blocks_memory_ += bytes;
