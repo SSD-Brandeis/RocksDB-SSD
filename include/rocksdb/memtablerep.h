@@ -638,6 +638,10 @@ class MemtableAdvisor {
 // sub-factory knobs from DBEnv.
 struct DynamicMemtableConfig {
   size_t   vector_prealloc        = 0;
+  size_t   vector_rep_count       = 0;
+  size_t   unsorted_vector_count  = 0;
+  size_t   sorted_vector_count    = 0;
+  size_t   skiplist_lookahead     = 0;
   size_t   bucket_count           = 50000;
   size_t   hash_skiplist_bucket_count = 0;
   size_t   hash_linklist_bucket_count = 0;

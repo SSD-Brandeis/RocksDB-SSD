@@ -6,8 +6,10 @@
 
 #include <atomic>
 #include <memory>
+#include <string>
 
 #include "logging/logging.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/slice_transform.h"
@@ -73,7 +75,12 @@ class DynamicMemtableFactory : public MemTableRepFactory {
     last_type_.store(type, std::memory_order_relaxed);
 
     const size_t buckets = has_prefix ? HashBuckets(type) : 0;
-    if (buckets > 0) {
+    const size_t count = VectorCount(type);
+    if (type == 2 || type == 5 || type == 6) {
+      ROCKS_LOG_INFO(logger, "[DynamicMemtableFactory] selected %s%s count=%zu",
+                     TypeName(type),
+                     has_prefix ? " (prefix extractor active)" : "", count);
+    } else if (buckets > 0) {
       ROCKS_LOG_INFO(logger,
                      "[DynamicMemtableFactory] selected %s (prefix extractor "
                      "active) bucket_count=%zu",
@@ -85,6 +92,12 @@ class DynamicMemtableFactory : public MemTableRepFactory {
     }
 
     auto sub = MakeSubFactory(type, has_prefix);
+    std::string options;
+    ConfigOptions co;
+    if (sub->GetOptionString(co, &options).ok()) {
+      ROCKS_LOG_INFO(logger, "[DynamicMemtableFactory] built %s options=%s id=%s", sub->Name(), options.c_str(),
+                     sub->GetId().c_str());
+    }
     return sub->CreateMemTableRep(cmp, allocator, transform, logger);
   }
 
@@ -103,6 +116,19 @@ class DynamicMemtableFactory : public MemTableRepFactory {
 
   size_t Buckets(size_t per_type) const {
     return per_type > 0 ? per_type : cfg_.bucket_count;
+  }
+
+  size_t VectorCount(int type) const {
+    switch (type) {
+      case 2:
+        return cfg_.vector_rep_count ? cfg_.vector_rep_count : cfg_.vector_prealloc;
+      case 5:
+        return cfg_.unsorted_vector_count ? cfg_.unsorted_vector_count : cfg_.vector_prealloc;
+      case 6:
+        return cfg_.sorted_vector_count ? cfg_.sorted_vector_count : cfg_.vector_prealloc;
+      default:
+        return 0;
+    }
   }
 
   size_t HashBuckets(int type) const {
@@ -125,7 +151,7 @@ class DynamicMemtableFactory : public MemTableRepFactory {
                                                      bool has_prefix) const {
     switch (type) {
       case 2:
-        return std::make_unique<VectorRepFactory>(cfg_.vector_prealloc);
+        return std::make_unique<VectorRepFactory>(VectorCount(2));
 
       case 3:
         if (!has_prefix) break;
@@ -143,10 +169,10 @@ class DynamicMemtableFactory : public MemTableRepFactory {
                                      cfg_.linklist_use_skiplist));
 
       case 5:
-        return std::make_unique<UnsortedVectorRepFactory>(cfg_.vector_prealloc);
+        return std::make_unique<UnsortedVectorRepFactory>(VectorCount(5));
 
       case 6:
-        return std::make_unique<SortedVectorRepFactory>(cfg_.vector_prealloc);
+        return std::make_unique<SortedVectorRepFactory>(VectorCount(6));
 
       case 7:
         return std::make_unique<LinkListRepFactory>();
@@ -169,7 +195,7 @@ class DynamicMemtableFactory : public MemTableRepFactory {
         break;
     }
     // Case 1 (SkipList) and all fallbacks land here.
-    return std::make_unique<SkipListFactory>();
+    return std::make_unique<SkipListFactory>(cfg_.skiplist_lookahead);
   }
 };
 

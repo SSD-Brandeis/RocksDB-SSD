@@ -122,6 +122,12 @@ class PhaseController : public MemtableAdvisor {
     ROCKS_LOG_INFO(log_, "[phase_controller] global %s", Join(global).c_str());
     ROCKS_LOG_INFO(log_, "[phase_controller] rate_limiter=%s %s", limiter_ ? "GenericRateLimiter" : "nullptr",
                    Join(limiter_global_).c_str());
+    if (limiter_) {
+      ROCKS_LOG_INFO(log_, "[phase_controller] rate_limiter_built refill_period_us=%lld fairness=%d mode=%d "
+                     "auto_tuned=%d rate_bytes_per_sec=%lld single_burst_bytes=%lld",
+                     (long long)refill_period_us_, fairness_, mode_, auto_tuned_ ? 1 : 0,
+                     (long long)limiter_->GetBytesPerSecond(), (long long)limiter_->GetSingleBurstBytes());
+    }
     for (int k = 0; k < kKinds; ++k) {
       ROCKS_LOG_INFO(log_, "[phase_controller] set %s memtable_factory=%d %s %s", Name(k), sets_[k].factory,
                      Join(sets_[k].options).c_str(), Calls(sets_[k]).c_str());
@@ -217,15 +223,31 @@ class PhaseController : public MemtableAdvisor {
     return kBadName;
   }
 
+  static std::unordered_map<std::string, std::string> OptionNames(bool db) {
+    std::string text;
+    std::unordered_map<std::string, std::string> names;
+    ConfigOptions co;
+    Status s = db ? GetStringFromDBOptions(co, DBOptions(), &text)
+                  : GetStringFromColumnFamilyOptions(co, ColumnFamilyOptions(), &text);
+    if (s.ok()) StringToMap(text, &names);
+    return names;
+  }
+
+  static bool IsDbOnly(const std::string& key) {
+    static const std::unordered_map<std::string, std::string> db = OptionNames(true);
+    static const std::unordered_map<std::string, std::string> cf = OptionNames(false);
+    return db.count(key) > 0 && cf.count(key) == 0;
+  }
+
   static bool Phase(KnobSet* s, const std::string& key, const std::string& value) {
-    if (key == "delayed_write_rate") s->db_options[key] = value;
+    if (IsDbOnly(key)) s->db_options[key] = value;
     else if (key == "low_pri") s->low_pri = (value == "true" || value == "1") ? 1 : 0;
     else if (key == "WriteOptions.rate_limiter_priority") s->write_priority = Priority(value);
     else if (key == "ReadOptions.rate_limiter_priority") s->read_priority = Priority(value);
     else if (key == "NewGenericRateLimiter.rate_bytes_per_sec") s->rate_bytes_per_sec = std::strtoll(value.c_str(), nullptr, 10);
     else if (key == "NewGenericRateLimiter.single_burst_bytes") s->single_burst_bytes = std::strtoll(value.c_str(), nullptr, 10);
     else return false;
-    if (key != "delayed_write_rate") s->calls[key] = value;
+    if (!IsDbOnly(key)) s->calls[key] = value;
     return true;
   }
 
@@ -256,11 +278,15 @@ class PhaseController : public MemtableAdvisor {
     else if (key == "HashLinkListRepFactory.bucket_count") cfg_.hash_linklist_bucket_count = v;
     else if (key == "HashLinkListRepFactory.threshold") cfg_.linklist_use_skiplist = static_cast<uint32_t>(v);
     else if (key == "HashVectorRepFactory.bucket_count") cfg_.hash_vector_bucket_count = v;
+    else if (key == "VectorRepFactory.count") cfg_.vector_rep_count = v;
+    else if (key == "UnsortedVectorRepFactory.count") cfg_.unsorted_vector_count = v;
+    else if (key == "SortedVectorRepFactory.count") cfg_.sorted_vector_count = v;
+    else if (key == "SkipListFactory.lookahead") cfg_.skiplist_lookahead = v;
     else if (key == "NewGenericRateLimiter.refill_period_us") refill_period_us_ = std::strtoll(value.c_str(), nullptr, 10);
     else if (key == "NewGenericRateLimiter.fairness") fairness_ = std::atoi(value.c_str());
     else if (key == "NewGenericRateLimiter.mode") mode_ = ModeOf(value);
     else if (key == "NewGenericRateLimiter.auto_tuned") auto_tuned_ = value == "true" || value == "1";
-    else if (key == "max_total_wal_size") global_db_[key] = value;
+    else if (IsDbOnly(key)) global_db_[key] = value;
     else global_cf_[key] = value;
     if (key == "NewGenericRateLimiter.refill_period_us" || key == "NewGenericRateLimiter.fairness" || key == "NewGenericRateLimiter.mode" || key == "NewGenericRateLimiter.auto_tuned") {
       limiter_global_[key] = value;
