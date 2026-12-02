@@ -1,0 +1,11 @@
+[package]
+name = "arctic-rocksdb"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+arctic = { package = "arctic-map", git = "https://github.com/nwtnni/arctic.git", rev = "efad26c696f28cfdbeec11377689d03f7ebed27d", features = ["opt-membarrier"] }
+mimalloc = "0.1.48"

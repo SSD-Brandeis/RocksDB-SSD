@@ -32,6 +32,7 @@ static bool TypeSupportsConcurrentInsert(int type) {
     case 8: // SimpleSkipList
     case 11: // ART
     case 12: // BTree
+    case 13: // ARCTIC
       return true;
     default:
       return false;
@@ -51,6 +52,7 @@ static const char* TypeName(int type) {
     case 9: return "HashVector";
     case 11: return "ART";
     case 12: return "BTree";
+    case 13: return "ARCTIC";
     default: return "Unknown";
   }
 }
@@ -190,6 +192,9 @@ class DynamicMemtableFactory : public MemTableRepFactory {
 
       case 12:
         return std::unique_ptr<MemTableRepFactory>(NewOLCBTreeRepFactory());
+
+      case 13:
+        return std::make_unique<ArcticRepFactory>();
 
       default:
         break;

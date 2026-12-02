@@ -618,6 +618,23 @@ class BTreeRepFactory : public MemTableRepFactory {
 // Applications implement this (e.g. by tracking operation mix) and pass a
 // pointer to NewDynamicMemTableFactory so the factory can consult it on
 // every CreateMemTableRep() call without being coupled to application code.
+class ArcticRepFactory : public MemTableRepFactory {
+ public:
+  explicit ArcticRepFactory() {}
+
+  static const char* kClassName() { return "ArcticRepFactory"; }
+  static const char* kNickName() { return "arctic"; }
+  const char* Name() const override { return kClassName(); }
+  const char* NickName() const override { return kNickName(); }
+
+  using MemTableRepFactory::CreateMemTableRep;
+  MemTableRep* CreateMemTableRep(const MemTableRep::KeyComparator&, Allocator*,
+                                 const SliceTransform*,
+                                 Logger* logger) override;
+
+  bool IsInsertConcurrentlySupported() const override { return true; }
+};
+
 class MemtableAdvisor {
  public:
   virtual ~MemtableAdvisor() {}

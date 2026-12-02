@@ -611,6 +611,7 @@ endif()
 
 include_directories(${PROJECT_SOURCE_DIR})
 include_directories(${PROJECT_SOURCE_DIR}/include)
+include_directories(${PROJECT_SOURCE_DIR}/memtable/arctic/include)
 
 if(USE_COROUTINES)
   if(USE_FOLLY OR USE_FOLLY_LITE)
@@ -822,6 +823,7 @@ set(SOURCES
         memtable/hash_vector_rep.cc
         memtable/skiplistrep.cc
         memtable/artrep.cc
+        memtable/arctic.cc
         memtable/btree_rep.cc
         memtable/simpleskiplistrep.cc
         memtable/dynamic_memtable_factory.cc
@@ -1208,14 +1210,14 @@ configure_file(util/build_version.cc.in ${BUILD_VERSION_CC} @ONLY)
 add_library(${ROCKSDB_STATIC_LIB} STATIC ${SOURCES} ${BUILD_VERSION_CC})
 target_include_directories(${ROCKSDB_STATIC_LIB} PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
-target_link_libraries(${ROCKSDB_STATIC_LIB} PRIVATE
+target_link_libraries(${ROCKSDB_STATIC_LIB} PRIVATE ${PROJECT_SOURCE_DIR}/memtable/arctic/target/release/libarctic_rocksdb.a dl pthread m
   ${THIRDPARTY_LIBS} ${SYSTEM_LIBS})
 
 if(ROCKSDB_BUILD_SHARED)
   add_library(${ROCKSDB_SHARED_LIB} SHARED ${SOURCES} ${BUILD_VERSION_CC})
   target_include_directories(${ROCKSDB_SHARED_LIB} PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>)
-  target_link_libraries(${ROCKSDB_SHARED_LIB} PRIVATE
+  target_link_libraries(${ROCKSDB_SHARED_LIB} PRIVATE ${PROJECT_SOURCE_DIR}/memtable/arctic/target/release/libarctic_rocksdb.a dl pthread m
     ${THIRDPARTY_LIBS} ${SYSTEM_LIBS})
 
   if(WIN32)
