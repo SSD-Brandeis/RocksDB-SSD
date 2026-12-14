@@ -85,14 +85,6 @@ RateLimiter::Mode ModeOf(RateLimiter* limiter) {
   return reads ? RateLimiter::Mode::kReadsOnly : RateLimiter::Mode::kWritesOnly;
 }
 
-void WriteChange(const Settings& change, JsonWriter* json) {
-  json->BeginObject();
-  for (const std::pair<const std::string, std::string>& entry : change) {
-    json->Key(entry.first).String(entry.second);
-  }
-  json->EndObject();
-}
-
 class SnapshotTrialRunner : public TrialRunner {
  public:
   SnapshotTrialRunner(const TrialSetup& setup, Settings current)
@@ -119,14 +111,27 @@ class SnapshotTrialRunner : public TrialRunner {
 
   Status Run(const Settings& requested,
              const TrialResult** result) override {
+    return Measure(requested, false, result);
+  }
+
+  Status Repeat(const Settings& requested,
+                const TrialResult** result) override {
+    return Measure(requested, true, result);
+  }
+
+ private:
+  Status Measure(const Settings& requested, bool repeat,
+                 const TrialResult** result) {
     *result = nullptr;
     const Settings change = CompleteChange(current_, requested);
     const std::map<std::string, size_t>::const_iterator found =
         index_.find(ChangeKey(change));
-    if (found != index_.end()) {
+    if (found != index_.end() &&
+        (!repeat || results_[found->second]->replay.requests == 0)) {
       *result = results_[found->second].get();
       return Status::OK();
     }
+    repeat = found != index_.end();
     if (Cancelled()) {
       return Status::Aborted("trials cancelled");
     }
@@ -136,6 +141,7 @@ class SnapshotTrialRunner : public TrialRunner {
     }
     std::unique_ptr<TrialResult> trial(new TrialResult());
     trial->id = results_.size();
+    trial->repeat = repeat;
     trial->change = change;
     trial->issues =
         Validate(current_, change, setup_.machine, setup_.policy);
@@ -154,6 +160,9 @@ class SnapshotTrialRunner : public TrialRunner {
       return Status::Incomplete("the trial budget is spent");
     }
     ++replays_;
+    if (setup_.on_start) {
+      setup_.on_start(*trial);
+    }
     s = Trial(rendered, trial.get());
     if (!s.ok()) {
       return s;
@@ -169,14 +178,15 @@ class SnapshotTrialRunner : public TrialRunner {
     return Keep(std::move(trial), result);
   }
 
- private:
   bool Cancelled() const {
     return setup_.cancel != nullptr && setup_.cancel->load();
   }
 
   Status Keep(std::unique_ptr<TrialResult> trial,
               const TrialResult** result) {
-    index_[ChangeKey(trial->change)] = results_.size();
+    if (!trial->repeat) {
+      index_[ChangeKey(trial->change)] = results_.size();
+    }
     results_.push_back(std::move(trial));
     *result = results_.back().get();
     if (setup_.on_trial) {
@@ -286,6 +296,9 @@ void TrialResult::WriteJson(JsonWriter* json) const {
   json->BeginObject();
   json->Key("id").Uint(id);
   json->Key("outcome").String(OutcomeName(outcome));
+  if (repeat) {
+    json->Key("repeat").Bool(true);
+  }
   json->Key("change");
   WriteChange(change, json);
   if (!error.empty()) {
@@ -314,6 +327,14 @@ void TrialResult::WriteJson(JsonWriter* json) const {
     json->Key("compaction_write_bytes").Uint(compaction_write_bytes);
     json->Key("flush_write_bytes").Uint(flush_write_bytes);
     json->Key("open_nanos").Uint(open_nanos);
+  }
+  json->EndObject();
+}
+
+void WriteChange(const Settings& change, JsonWriter* json) {
+  json->BeginObject();
+  for (const std::pair<const std::string, std::string>& entry : change) {
+    json->Key(entry.first).String(entry.second);
   }
   json->EndObject();
 }

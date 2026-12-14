@@ -110,5 +110,14 @@ Status ApplyChange(DB* db, ColumnFamilyHandle* column_family,
 
 const char* VerdictName(ReadBack::Verdict verdict);
 
+// Applies `change` (completed, CompleteChange) to the live database, whose
+// knobs hold `current`, and reads it back. If RocksDB refuses a call or holds
+// another value, puts back what the change moved and fails. Writes "apply",
+// "applied" and, after a failure, "revert", "revert_status" and
+// "not_restored" (bytes_per_sync cannot return to 0 once SetDBOptions ran)
+// into the open JSON object.
+Status ApplyToLive(DB* live, const Settings& current, const Settings& change,
+                   JsonWriter* json);
+
 }  // namespace auto_tune
 }  // namespace ROCKSDB_NAMESPACE

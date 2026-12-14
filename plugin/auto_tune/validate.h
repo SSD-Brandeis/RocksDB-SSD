@@ -54,6 +54,11 @@ std::vector<Issue> Validate(const Settings& current, const Settings& change,
                             const Machine& machine,
                             const ValidationPolicy& policy);
 
+// What the memory-exceeds-budget rule counts for a database holding
+// `settings`: write_buffer_size * max_write_buffer_number plus the block and
+// row cache capacities. Zero if one of them cannot be read.
+uint64_t MemoryBudget(const Settings& settings);
+
 // No issue is an error.
 bool Runnable(const std::vector<Issue>& issues);
 

@@ -5,5 +5,6 @@ set(auto_tune_TESTS
     auto_tune_db_test.cc
     auto_tune_knobs_test.cc
     auto_tune_chain_test.cc
+    methods/auto_tune_methods_test.cc
     PARENT_SCOPE)
 set(auto_tune_HEADERS auto_tune.h PARENT_SCOPE)

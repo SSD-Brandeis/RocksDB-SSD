@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "rocksdb/options.h"
 #include "rocksdb/status.h"
@@ -21,6 +22,33 @@ class AutoTuneListener {
  public:
   virtual ~AutoTuneListener() = default;
   virtual void OnEvent(const std::string& name, const std::string& json) = 0;
+};
+
+// A knob's place in a ranking: how much it matters for the window and which
+// way helps.
+struct AutoTuneKnobRank {
+  std::string knob;
+  double importance = 0.0;
+  // +1 when a larger value (or true) helps, -1 when a smaller one (or false)
+  // does, 0 unknown.
+  int direction = 0;
+};
+
+// Ranks the candidate knobs of a tuning for the "callback" selector, for
+// example by asking a language model: the database makes no network calls
+// and holds no keys, the application does. Called on the tuning thread.
+class AutoTuneKnobRanker {
+ public:
+  virtual ~AutoTuneKnobRanker() = default;
+  // `request` is a JSON object: "profile" (the window's requests), "tree" (the
+  // tree its snapshot holds), "baseline" (the trial of the current options)
+  // and "knobs", one object per candidate with its "name", "current" value,
+  // "kind", "levels" or "low", "high", "log" and "specials", "group",
+  // "branch" and "source" (the RocksDB header line that documents it).
+  // Fills *ranked, most important first. Names that are not candidates are
+  // ignored; candidates left out follow, in the request's order.
+  virtual Status Rank(const std::string& request,
+                      std::vector<AutoTuneKnobRank>* ranked) = 0;
 };
 
 struct AutoTuneOptions {
@@ -54,9 +82,15 @@ struct AutoTuneOptions {
 
   // How a tuning looks for better options: the knobs that survive pruning
   // go to the selector, which ranks them; the tuner searches the top ones.
-  // Built in: selector "all" (every knob, no trials), tuner "random".
+  // Selectors: "all" (every knob, no trials), "random" (a random order, no
+  // trials), "group_screening", "plackett_burman",
+  // "plackett_burman_foldover", "lasso", "callback" (knob_ranker). Tuners:
+  // "random", "gp_bo".
   std::string selector = "all";
   std::string tuner = "random";
+
+  // Ranks the knobs for selector "callback".
+  std::shared_ptr<AutoTuneKnobRanker> knob_ranker;
 
   // Trials per tuning, the baseline (the current options) included. Each
   // replays the window on a copy of its snapshot.
@@ -82,8 +116,29 @@ struct AutoTuneOptions {
   double min_improvement = 0.05;
   double stall_slack = 0.01;
 
+  // The best trial and the current options are each measured this many times
+  // in all, alternating, and the best is applied only if the geometric mean
+  // of its rates still beats theirs. One applies the best single trial. The
+  // repeats come on top of trial_budget.
+  int confirm_trials = 3;
+
+  // After a change is applied, the live database's throughput in the
+  // following windows (recorded for a tuning or only timed) is compared with
+  // that of the window the change was found on, for up to this many windows.
+  // Zero turns the watch off.
+  int watch_windows = 2;
+  // A watched window slower than the tuned window by more than this share
+  // puts the change back.
+  double revert_drop = 0.25;
+  // Above zero, a change is also put back when, at the end of its watch, the
+  // one-sided 95% Wilson lower bound of the share of watched windows at least
+  // as fast as the tuned window is below this level.
+  double keep_level = 0.0;
+
   // Memory the database may use, which candidates are validated against.
-  // Zero means the machine's physical memory.
+  // Zero means the machine's physical memory. A trial runs beside the live
+  // database, so its candidates get only what the live database's memtables
+  // and caches leave of it.
   uint64_t memory_limit = 0;
 
   // Bounds and rules stated only in RocksDB's documentation warn instead of
@@ -107,6 +162,7 @@ enum class AutoTuneState : uint8_t {
   kIdle,       // no window: before the first shift, or tunings used up
   kRecording,  // a window is recording the application's requests
   kTuning,     // a finished window is being tuned on
+  kWatching,   // timing the live database after a change (watch_windows)
   kStopped,    // closed, or stopped after an error
 };
 
@@ -125,6 +181,8 @@ struct AutoTuneStatus {
   uint64_t unrecorded_requests = 0;
   // Time the application's requests were held, since the database opened.
   uint64_t held_micros = 0;
+  // Changes put back by the watch.
+  uint64_t reverts = 0;
   std::string last_error;
   // The last finished tuning's report, as JSON.
   std::string last_tuning;

@@ -3,7 +3,10 @@
 #include <limits>
 
 #include "plugin/auto_tune/chain.h"
+#include "plugin/auto_tune/change.h"
 #include "plugin/auto_tune/json.h"
+#include "plugin/auto_tune/methods/math/design.h"
+#include "plugin/auto_tune/validate.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/metadata.h"
 #include "rocksdb/utilities/checkpoint.h"
@@ -164,15 +167,16 @@ Request::Request(AutoTuneDBImpl* db) : db_(db) {
   db_->gate_.Enter();
   writer_ = db_->writer_.load(std::memory_order_acquire);
   if (writer_ == nullptr) {
+    if (db_->timed_.load(std::memory_order_acquire)) {
+      db_->timed_requests_.fetch_add(1, std::memory_order_relaxed);
+      db_->CheckDue(db_->clock_->NowMicros());
+    }
     return;
   }
   const uint64_t now = db_->clock_->NowMicros();
   const uint64_t start = db_->window_start_.load(std::memory_order_relaxed);
   micros_ = now > start ? now - start : 0;
-  if (now >= db_->window_end_.load(std::memory_order_relaxed) &&
-      !db_->due_.exchange(true)) {
-    db_->WindowDue();
-  }
+  db_->CheckDue(now);
 }
 
 Status OpenAutoTuneDB(const Options& options, const AutoTuneOptions& tuning,
@@ -393,6 +397,8 @@ Status AutoTuneDBImpl::Shift() {
     phase = ++status_.phase;
   }
   DropWindow();
+  timed_.store(false, std::memory_order_release);
+  EndWatch("shift");
   tunings_in_phase_ = 0;
   JsonWriter json;
   json.BeginObject().Key("phase").Uint(phase).EndObject();
@@ -512,6 +518,9 @@ void AutoTuneDBImpl::EndWindowAndTune() {
     window.phase = status_.phase;
   }
   if (writer == nullptr) {
+    if (timed_.load(std::memory_order_acquire)) {
+      EndTimedWindow();
+    }
     gate_.Open();
     return;
   }
@@ -524,6 +533,8 @@ void AutoTuneDBImpl::EndWindowAndTune() {
   Status s = writer->Finish();
   window.requests = writer->requests();
   window.bytes = writer->bytes();
+  const double rate = WindowRate(window.requests);
+  Judge(window.number, rate);
   JsonWriter profile;
   writer->profile().WriteJson(&profile);
   window.profile = profile.str();
@@ -560,9 +571,15 @@ void AutoTuneDBImpl::EndWindowAndTune() {
 
   if (s.ok() && !cancel_.load()) {
     SetState(AutoTuneState::kTuning);
+    Settings before;
+    const bool read =
+        ReadSettings(db_, db_->DefaultColumnFamily(), &before).ok();
     std::string report;
     s = runner_->Run(window, db_, cancel_, &report);
     const bool cancelled = cancel_.load();
+    if (read && !cancelled) {
+      Watch(window.number, rate, before);
+    }
     if (s.ok() && !cancelled) {
       std::lock_guard<std::mutex> lock(mutex_);
       ++status_.tunings;
@@ -607,10 +624,174 @@ void AutoTuneDBImpl::EndWindowAndTune() {
   }
   if (more) {
     StartWindow().PermitUncheckedError();
+  } else if (watch_.active && !cancel_.load()) {
+    StartTimedWindow();
   } else {
     SetState(AutoTuneState::kIdle);
   }
   gate_.Open();
+}
+
+void AutoTuneDBImpl::StartTimedWindow() {
+  const uint64_t now = clock_->NowMicros();
+  window_start_.store(now, std::memory_order_relaxed);
+  window_end_.store(now + static_cast<uint64_t>(tuning_.window.count()),
+                    std::memory_order_relaxed);
+  timed_requests_.store(0, std::memory_order_relaxed);
+  due_.store(false);
+  SetState(AutoTuneState::kWatching);
+  timed_.store(true, std::memory_order_release);
+}
+
+void AutoTuneDBImpl::EndTimedWindow() {
+  timed_.store(false, std::memory_order_release);
+  due_.store(false);
+  Judge(0, WindowRate(timed_requests_.load(std::memory_order_relaxed)));
+  if (watch_.active && !cancel_.load()) {
+    StartTimedWindow();
+  } else {
+    SetState(AutoTuneState::kIdle);
+  }
+}
+
+double AutoTuneDBImpl::WindowRate(uint64_t requests) const {
+  const uint64_t start = window_start_.load(std::memory_order_relaxed);
+  const uint64_t now = clock_->NowMicros();
+  const double seconds =
+      static_cast<double>(now > start ? now - start : 0) / 1e6;
+  return seconds > 0.0 ? static_cast<double>(requests) / seconds : 0.0;
+}
+
+void AutoTuneDBImpl::Watch(uint64_t window, double rate,
+                           const Settings& before) {
+  Settings after;
+  if (tuning_.watch_windows <= 0 || !(rate > 0.0) ||
+      !ReadSettings(db_, db_->DefaultColumnFamily(), &after).ok()) {
+    return;
+  }
+  Watched watch;
+  for (const std::pair<const std::string, std::string>& entry : after) {
+    const Settings::const_iterator old = before.find(entry.first);
+    const KnobInfo* knob = FindKnob(entry.first);
+    if (old == before.end() || knob == nullptr ||
+        !SameValue(*knob, old->second, entry.second)) {
+      watch.after[entry.first] = entry.second;
+      if (old != before.end()) {
+        watch.before[entry.first] = old->second;
+      }
+    }
+  }
+  if (watch.after.empty()) {
+    return;
+  }
+  EndWatch("a new change");
+  watch.active = true;
+  watch.window = window;
+  watch.tuned_rate = rate;
+  watch_ = std::move(watch);
+  JsonWriter json;
+  json.BeginObject()
+      .Key("window")
+      .Uint(window)
+      .Key("tuned_rate")
+      .Double(rate)
+      .Key("decision")
+      .String("watching")
+      .EndObject();
+  Emit("watch", json.str());
+}
+
+void AutoTuneDBImpl::Judge(uint64_t window, double rate) {
+  if (!watch_.active) {
+    return;
+  }
+  ++watch_.windows;
+  const double ratio = rate / watch_.tuned_rate;
+  if (ratio >= 1.0) {
+    ++watch_.wins;
+  }
+  const bool slower = ratio < 1.0 - tuning_.revert_drop;
+  const bool shown = tuning_.keep_level > 0.0 &&
+                     WilsonLowerBound(watch_.wins, watch_.windows, 1.645) >=
+                         tuning_.keep_level;
+  const bool last =
+      watch_.windows >= static_cast<uint64_t>(tuning_.watch_windows);
+  const bool revert = slower || (last && !shown && tuning_.keep_level > 0.0);
+  const char* decision =
+      revert ? "reverted" : (shown || last ? "kept" : "watching");
+  JsonWriter json;
+  json.BeginObject()
+      .Key("watched")
+      .Uint(watch_.window)
+      .Key("window")
+      .Uint(window)
+      .Key("rate")
+      .Double(rate)
+      .Key("tuned_rate")
+      .Double(watch_.tuned_rate)
+      .Key("ratio")
+      .Double(ratio)
+      .Key("windows")
+      .Uint(watch_.windows)
+      .Key("wins")
+      .Uint(watch_.wins)
+      .Key("decision")
+      .String(decision);
+  if (revert) {
+    json.Key("why").String(slower ? "slower than the tuned window"
+                                  : "not shown to help");
+    ColumnFamilyHandle* family = db_->DefaultColumnFamily();
+    Settings now;
+    Status s = ReadSettings(db_, family, &now);
+    Settings back = watch_.before;
+    json.Key("not_restorable").BeginArray();
+    for (const Issue& issue :
+         Validate(now, back, Machine{0, 0, -1, -1},
+                  ValidationPolicy{tuning_.relax_doc})) {
+      if (issue.severity != Severity::kError) {
+        continue;
+      }
+      for (const std::string& knob : issue.knobs) {
+        if (back.erase(knob) > 0) {
+          json.String(knob);
+        }
+      }
+    }
+    json.EndArray();
+    if (s.ok()) {
+      s = ApplyToLive(db_, now, back, &json);
+    }
+    json.Key("revert_status").String(s.ToString());
+    if (!s.ok()) {
+      SetError(s);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++status_.reverts;
+  }
+  json.EndObject();
+  Emit("watch", json.str());
+  if (revert || shown || last) {
+    watch_.active = false;
+  }
+}
+
+void AutoTuneDBImpl::EndWatch(const char* why) {
+  if (!watch_.active) {
+    return;
+  }
+  watch_.active = false;
+  JsonWriter json;
+  json.BeginObject()
+      .Key("watched")
+      .Uint(watch_.window)
+      .Key("windows")
+      .Uint(watch_.windows)
+      .Key("decision")
+      .String("kept")
+      .Key("why")
+      .String(why)
+      .EndObject();
+  Emit("watch", json.str());
 }
 
 void AutoTuneDBImpl::RemoveWindowFiles(const std::string& recording,

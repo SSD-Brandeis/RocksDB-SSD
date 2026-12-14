@@ -1,14 +1,17 @@
 #include "plugin/auto_tune/chain.h"
 
 #include <algorithm>
+#include <cmath>
+#include <functional>
 
 #include "plugin/auto_tune/change.h"
 #include "plugin/auto_tune/json.h"
-#include "plugin/auto_tune/methods.h"
+#include "plugin/auto_tune/methods/methods.h"
 #include "plugin/auto_tune/prune.h"
 #include "plugin/auto_tune/settings.h"
 #include "plugin/auto_tune/space.h"
 #include "plugin/auto_tune/trial.h"
+#include "plugin/auto_tune/validate.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
 
@@ -32,43 +35,60 @@ class ChainTuning : public Tuning {
 
   Status Run(const Window& window, DB* live, const std::atomic<bool>& cancel,
              std::string* report) override {
-    Machine machine = Machine::Detect();
-    if (options_.memory_limit > 0) {
-      machine.memory_bytes = options_.memory_limit;
-    }
-    const ValidationPolicy policy{options_.relax_doc};
-    TrialSetup setup;
-    setup.live = live;
-    setup.fs = live->GetEnv()->GetFileSystem();
-    setup.snapshot = window.snapshot;
-    setup.recording = window.recording;
-    setup.dir = window.snapshot + ".trials";
-    setup.machine = machine;
-    setup.policy = policy;
-    setup.time_cap = options_.trial_time_cap;
-    setup.budget = static_cast<uint64_t>(options_.trial_budget);
-    setup.cancel = &cancel;
-    setup.before_trial = options_.before_trial;
-    setup.on_trial = [&](const TrialResult& trial) {
-      JsonWriter event;
-      event.BeginObject()
-          .Key("phase")
-          .Uint(window.phase)
-          .Key("window")
-          .Uint(window.number)
-          .Key("trial");
-      trial.WriteJson(&event);
-      event.EndObject();
-      Emit("trial", event.str());
-    };
-
     JsonWriter json;
     json.BeginObject();
     json.Key("selector").String(selector_->Name());
     json.Key("tuner").String(tuner_->Name());
     json.Key("seed").Uint(seed_ + window.number);
+    Machine machine{};
+    Status s = TrialMachine(live, &machine);
+    const ValidationPolicy policy{options_.relax_doc};
     std::unique_ptr<TrialRunner> trials;
-    Status s = NewSnapshotTrialRunner(setup, &trials);
+    if (s.ok()) {
+      json.Key("trial_memory_bytes").Uint(machine.memory_bytes);
+      TrialSetup setup;
+      setup.live = live;
+      setup.fs = live->GetEnv()->GetFileSystem();
+      setup.snapshot = window.snapshot;
+      setup.recording = window.recording;
+      setup.dir = window.snapshot + ".trials";
+      setup.machine = machine;
+      setup.policy = policy;
+      setup.time_cap = options_.trial_time_cap;
+      setup.budget = static_cast<uint64_t>(options_.trial_budget) + Reserve();
+      setup.cancel = &cancel;
+      setup.before_trial = options_.before_trial;
+      setup.on_start = [&](const TrialResult& trial) {
+        JsonWriter event;
+        event.BeginObject()
+            .Key("phase")
+            .Uint(window.phase)
+            .Key("window")
+            .Uint(window.number)
+            .Key("trial")
+            .Uint(trial.id);
+        if (trial.repeat) {
+          event.Key("repeat").Bool(true);
+        }
+        event.Key("change");
+        WriteChange(trial.change, &event);
+        event.EndObject();
+        Emit("trial_started", event.str());
+      };
+      setup.on_trial = [&](const TrialResult& trial) {
+        JsonWriter event;
+        event.BeginObject()
+            .Key("phase")
+            .Uint(window.phase)
+            .Key("window")
+            .Uint(window.number)
+            .Key("trial");
+        trial.WriteJson(&event);
+        event.EndObject();
+        Emit("trial", event.str());
+      };
+      s = NewSnapshotTrialRunner(setup, &trials);
+    }
     if (s.ok()) {
       s = Chain(window, live, cancel, trials.get(), machine, policy,
                 seed_ + window.number, &json);
@@ -81,6 +101,24 @@ class ChainTuning : public Tuning {
   }
 
  private:
+  // The machine trials are checked against. A trial runs beside the live
+  // database, so it has only the memory the live one's memtables and caches
+  // leave.
+  Status TrialMachine(DB* live, Machine* machine) const {
+    *machine = Machine::Detect();
+    if (options_.memory_limit > 0) {
+      machine->memory_bytes = options_.memory_limit;
+    }
+    Settings current;
+    const Status s = ReadSettings(live, live->DefaultColumnFamily(), &current);
+    if (s.ok() && machine->memory_bytes > 0) {
+      const uint64_t held = MemoryBudget(current);
+      machine->memory_bytes =
+          held < machine->memory_bytes ? machine->memory_bytes - held : 1;
+    }
+    return s;
+  }
+
   Status Chain(const Window& window, DB* live,
                const std::atomic<bool>& cancel, TrialRunner* trials,
                const Machine& machine, const ValidationPolicy& policy,
@@ -116,6 +154,10 @@ class ChainTuning : public Tuning {
     space.WriteJson(json);
 
     const Objective objective{options_.min_improvement, options_.stall_slack};
+    const uint64_t reserve = Reserve();
+    const auto budget = [&]() {
+      return trials->remaining() > reserve ? trials->remaining() - reserve : 0;
+    };
     MethodContext context;
     context.space = &space;
     context.trials = trials;
@@ -123,10 +165,15 @@ class ChainTuning : public Tuning {
     context.machine = machine;
     context.policy = policy;
     context.budget = static_cast<uint64_t>(
-        options_.selection_share * static_cast<double>(trials->remaining()));
+        options_.selection_share * static_cast<double>(budget()));
     context.seed = seed;
+    context.baseline = baseline;
+    context.profile = window.profile;
+    context.tree = window.tree;
+    context.ranker = options_.knob_ranker.get();
     std::vector<RankedKnob> ranked;
     s = selector_->Select(context, &ranked);
+    json->Key("selector_status").String(s.ToString());
     if (!s.ok() && !s.IsIncomplete()) {
       return s;
     }
@@ -155,37 +202,39 @@ class ChainTuning : public Tuning {
 
     const Space tuned = space.Subspace(chosen);
     context.space = &tuned;
-    context.budget = trials->remaining();
+    context.budget = budget();
     context.seed = seed ^ kTunerSeedOffset;
     s = tuner_->Tune(context);
+    json->Key("tuner_status").String(s.ToString());
     if (!s.ok() && !s.IsIncomplete()) {
       return s;
     }
 
     const TrialResult* winner = nullptr;
-    json->Key("trials").BeginArray();
     for (const TrialResult* trial : trials->results()) {
-      json->BeginObject()
-          .Key("id")
-          .Uint(trial->id)
-          .Key("outcome")
-          .String(OutcomeName(trial->outcome))
-          .Key("knobs")
-          .Uint(trial->change.size())
-          .Key("throughput")
-          .Double(trial->throughput())
-          .Key("stall_share")
-          .Double(trial->stall_share())
-          .EndObject();
-      if (trial != baseline && objective.Beats(*trial, *baseline) &&
+      if (trial != baseline && !trial->repeat &&
+          objective.Beats(*trial, *baseline) &&
           (winner == nullptr ||
            objective.Score(*trial) > objective.Score(*winner))) {
         winner = trial;
       }
     }
-    json->EndArray();
-    if (winner == nullptr) {
-      json->Key("winner").Null();
+    bool confirmed = winner != nullptr;
+    if (winner != nullptr && options_.confirm_trials > 1) {
+      s = Confirm(trials, *winner, objective, &confirmed, json);
+      if (!s.ok() && !s.IsIncomplete()) {
+        WriteTrials(*trials, json);
+        return s;
+      }
+    }
+    WriteTrials(*trials, json);
+    if (winner == nullptr || !confirmed) {
+      json->Key("winner");
+      if (winner == nullptr) {
+        json->Null();
+      } else {
+        json->Uint(winner->id);
+      }
       json->Key("applied").Bool(false);
       return Status::OK();
     }
@@ -196,6 +245,89 @@ class ChainTuning : public Tuning {
       return Status::Aborted("cancelled before applying the winner");
     }
     return ApplyToLive(live, trials->current(), winner->change, json);
+  }
+
+  // Trials kept back from the methods for the confirmation.
+  uint64_t Reserve() const {
+    return options_.confirm_trials > 1
+               ? 2 * static_cast<uint64_t>(options_.confirm_trials - 1)
+               : 0;
+  }
+
+  // Measures the winner and the current options again, alternating, until
+  // each has confirm_trials trials, and whether the winner still beats them.
+  Status Confirm(TrialRunner* trials, const TrialResult& winner,
+                 const Objective& objective, bool* confirmed,
+                 JsonWriter* json) {
+    Status s;
+    for (int i = 1; s.ok() && i < options_.confirm_trials; ++i) {
+      const TrialResult* result = nullptr;
+      s = trials->Repeat(winner.change, &result);
+      if (s.ok()) {
+        s = trials->Repeat(Settings(), &result);
+      }
+    }
+    const std::string winner_key = ChangeKey(winner.change);
+    const std::string baseline_key = ChangeKey(Settings());
+    std::vector<const TrialResult*> mine;
+    std::vector<const TrialResult*> theirs;
+    for (const TrialResult* trial : trials->results()) {
+      const std::string key = ChangeKey(trial->change);
+      if (key == winner_key) {
+        mine.push_back(trial);
+      } else if (key == baseline_key) {
+        theirs.push_back(trial);
+      }
+    }
+    *confirmed = s.ok() && objective.Beats(mine, theirs);
+    json->Key("confirm").BeginObject();
+    json->Key("status").String(s.ToString());
+    const std::function<void(const char*,
+                             const std::vector<const TrialResult*>&)>
+        list = [&](const char* name,
+                   const std::vector<const TrialResult*>& results) {
+          json->Key(name).BeginArray();
+          for (const TrialResult* trial : results) {
+            json->Uint(trial->id);
+          }
+          json->EndArray();
+        };
+    list("winner_trials", mine);
+    list("baseline_trials", theirs);
+    double log_gain = 0.0;
+    for (const TrialResult* trial : mine) {
+      log_gain += std::log(std::max(objective.Score(*trial), 1e-300)) /
+                  static_cast<double>(mine.size());
+    }
+    for (const TrialResult* trial : theirs) {
+      log_gain -= std::log(std::max(objective.Score(*trial), 1e-300)) /
+                  static_cast<double>(theirs.size());
+    }
+    json->Key("improvement").Double(std::expm1(log_gain));
+    json->Key("confirmed").Bool(*confirmed);
+    json->EndObject();
+    return s;
+  }
+
+  static void WriteTrials(const TrialRunner& trials, JsonWriter* json) {
+    json->Key("trials").BeginArray();
+    for (const TrialResult* trial : trials.results()) {
+      json->BeginObject()
+          .Key("id")
+          .Uint(trial->id)
+          .Key("outcome")
+          .String(OutcomeName(trial->outcome))
+          .Key("repeat")
+          .Bool(trial->repeat)
+          .Key("knobs")
+          .Uint(trial->change.size())
+          .Key("throughput")
+          .Double(trial->throughput())
+          .Key("stall_share")
+          .Double(trial->stall_share())
+          .EndObject();
+    }
+    json->EndArray();
   }
 
   void Emit(const char* name, const std::string& json) {
@@ -213,62 +345,6 @@ class ChainTuning : public Tuning {
 bool InUnit(double value) { return value >= 0.0 && value <= 1.0; }
 
 }  // namespace
-
-Status ApplyToLive(DB* live, const Settings& current, const Settings& change,
-                 JsonWriter* json) {
-  ColumnFamilyHandle* family = live->DefaultColumnFamily();
-  const Settings completed = CompleteChange(current, change);
-  Change rendered;
-  ApplyResult applied;
-  Status s = RenderChange(current, completed, &rendered);
-  if (s.ok()) {
-    s = ApplyChange(live, family, completed, rendered, &applied);
-  }
-  json->Key("apply");
-  applied.WriteJson(json);
-  const bool held = s.ok() && applied.AllHeld();
-  json->Key("applied").Bool(held);
-  if (held) {
-    return Status::OK();
-  }
-  Settings now;
-  Settings back;
-  for (const std::pair<const std::string, std::string>& entry : completed) {
-    const Settings::const_iterator found = current.find(entry.first);
-    if (found != current.end()) {
-      back[found->first] = found->second;
-    }
-  }
-  Change undo;
-  ApplyResult reverted;
-  Status r = ReadSettings(live, family, &now);
-  if (r.ok()) {
-    r = RenderChange(now, back, &undo);
-  }
-  if (r.ok()) {
-    r = ApplyChange(live, family, back, undo, &reverted);
-  }
-  json->Key("revert");
-  reverted.WriteJson(json);
-  json->Key("revert_status").String(r.ToString());
-  json->Key("not_restored").BeginArray();
-  Settings restored;
-  if (r.ok() && ReadSettings(live, family, &restored).ok()) {
-    for (const std::pair<const std::string, std::string>& entry : back) {
-      const Settings::const_iterator value = restored.find(entry.first);
-      const KnobInfo* knob = FindKnob(entry.first);
-      if (value == restored.end() || knob == nullptr ||
-          !SameValue(*knob, entry.second, value->second)) {
-        json->String(entry.first);
-      }
-    }
-  }
-  json->EndArray();
-  r.PermitUncheckedError();
-  return s.ok() ? Status::Aborted(
-                      "the live database did not hold the change")
-                : s;
-}
 
 Status NewChainTuning(const AutoTuneOptions& options,
                       std::unique_ptr<Tuning>* tuning) {
@@ -293,6 +369,14 @@ Status NewChainTuning(const AutoTuneOptions& options,
     return Status::InvalidArgument(
         "AutoTuneOptions::min_improvement and stall_slack must not be "
         "negative");
+  }
+  if (options.confirm_trials < 1) {
+    return Status::InvalidArgument(
+        "AutoTuneOptions::confirm_trials must be at least 1");
+  }
+  if (options.selector == "callback" && options.knob_ranker == nullptr) {
+    return Status::InvalidArgument(
+        "AutoTuneOptions::selector callback needs a knob_ranker");
   }
   std::unique_ptr<KnobSelector> selector;
   Status s = NewKnobSelector(options.selector, &selector);

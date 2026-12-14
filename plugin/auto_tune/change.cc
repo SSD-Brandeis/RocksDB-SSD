@@ -548,5 +548,61 @@ Status ApplyChange(DB* db, ColumnFamilyHandle* column_family,
   return s;
 }
 
+Status ApplyToLive(DB* live, const Settings& current, const Settings& change,
+                 JsonWriter* json) {
+  ColumnFamilyHandle* family = live->DefaultColumnFamily();
+  const Settings completed = CompleteChange(current, change);
+  Change rendered;
+  ApplyResult applied;
+  Status s = RenderChange(current, completed, &rendered);
+  if (s.ok()) {
+    s = ApplyChange(live, family, completed, rendered, &applied);
+  }
+  json->Key("apply");
+  applied.WriteJson(json);
+  const bool held = s.ok() && applied.AllHeld();
+  json->Key("applied").Bool(held);
+  if (held) {
+    return Status::OK();
+  }
+  Settings now;
+  Settings back;
+  for (const std::pair<const std::string, std::string>& entry : completed) {
+    const Settings::const_iterator found = current.find(entry.first);
+    if (found != current.end()) {
+      back[found->first] = found->second;
+    }
+  }
+  Change undo;
+  ApplyResult reverted;
+  Status r = ReadSettings(live, family, &now);
+  if (r.ok()) {
+    r = RenderChange(now, back, &undo);
+  }
+  if (r.ok()) {
+    r = ApplyChange(live, family, back, undo, &reverted);
+  }
+  json->Key("revert");
+  reverted.WriteJson(json);
+  json->Key("revert_status").String(r.ToString());
+  json->Key("not_restored").BeginArray();
+  Settings restored;
+  if (r.ok() && ReadSettings(live, family, &restored).ok()) {
+    for (const std::pair<const std::string, std::string>& entry : back) {
+      const Settings::const_iterator value = restored.find(entry.first);
+      const KnobInfo* knob = FindKnob(entry.first);
+      if (value == restored.end() || knob == nullptr ||
+          !SameValue(*knob, entry.second, value->second)) {
+        json->String(entry.first);
+      }
+    }
+  }
+  json->EndArray();
+  r.PermitUncheckedError();
+  return s.ok() ? Status::Aborted(
+                      "the live database did not hold the change")
+                : s;
+}
+
 }  // namespace auto_tune
 }  // namespace ROCKSDB_NAMESPACE

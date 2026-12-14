@@ -11,6 +11,7 @@
 #include "plugin/auto_tune/auto_tune.h"
 #include "plugin/auto_tune/gate.h"
 #include "plugin/auto_tune/recording.h"
+#include "plugin/auto_tune/settings.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace auto_tune {
@@ -204,6 +205,13 @@ class AutoTuneDBImpl : public AutoTuneDB {
     return recording_window_.load(std::memory_order_acquire);
   }
   void WindowDue();
+  // Starts the tuning of a window that ended at `now`, once.
+  void CheckDue(uint64_t now) {
+    if (now >= window_end_.load(std::memory_order_relaxed) &&
+        !due_.exchange(true)) {
+      WindowDue();
+    }
+  }
 
   void Loop();
   Status Shift();
@@ -212,6 +220,19 @@ class AutoTuneDBImpl : public AutoTuneDB {
   void DropWindow();
   void RemoveWindowFiles(const std::string& recording,
                          const std::string& snapshot);
+  // A window that is only timed, while a change is watched and no tuning is
+  // left in the phase.
+  void StartTimedWindow();
+  void EndTimedWindow();
+  // The application's requests per second in the window that started at
+  // window_start_ and closes now.
+  double WindowRate(uint64_t requests) const;
+  // Watches the change a tuning made to the live database, if any.
+  void Watch(uint64_t window, double rate, const Settings& before);
+  // Compares a window's rate under the watched change with the tuned window's
+  // and keeps the change, puts it back, or watches on.
+  void Judge(uint64_t window, double rate);
+  void EndWatch(const char* why);
   void StopTuning();
   void SetState(AutoTuneState state);
   void SetError(const Status& s);
@@ -234,6 +255,8 @@ class AutoTuneDBImpl : public AutoTuneDB {
   std::atomic<uint64_t> unrecorded_{0};
   std::atomic<uint64_t> next_iterator_{1};
   std::atomic<bool> cancel_{false};
+  std::atomic<bool> timed_{false};
+  std::atomic<uint64_t> timed_requests_{0};
 
   // Owned by the tuning thread.
   std::unique_ptr<RecordingWriter> window_writer_;
@@ -243,6 +266,17 @@ class AutoTuneDBImpl : public AutoTuneDB {
   uint64_t window_pending_bytes_ = 0;
   uint64_t window_l0_files_ = 0;
   uint64_t tunings_in_phase_ = 0;
+  struct Watched {
+    bool active = false;
+    uint64_t window = 0;
+    double tuned_rate = 0.0;
+    // The knobs the change moved: their values before and after.
+    Settings before;
+    Settings after;
+    uint64_t windows = 0;
+    uint64_t wins = 0;
+  };
+  Watched watch_;
 
   mutable std::mutex mutex_;
   std::condition_variable changed_;

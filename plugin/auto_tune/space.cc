@@ -60,6 +60,8 @@ std::string Reason(const Reasons& reasons, const std::string& knob,
   return why == found->second.end() ? "" : why->second;
 }
 
+constexpr double kBelowOne = 1.0 - 1e-9;
+
 size_t Index(double u, size_t count) {
   return std::min(static_cast<size_t>(u * static_cast<double>(count)),
                   count - 1);
@@ -69,6 +71,17 @@ std::string Format(const char* format, double value) {
   char text[64];
   snprintf(text, sizeof(text), format, value);
   return text;
+}
+
+// The u of the point `r` of the way through the range.
+double InRange(const Dimension& dimension, double r) {
+  return dimension.specials.empty()
+             ? r
+             : Dimension::kSpecialShare + r * (1.0 - Dimension::kSpecialShare);
+}
+
+std::string Middle(const Dimension& dimension) {
+  return dimension.Value(InRange(dimension, 0.5));
 }
 
 bool Opens(const KnobInfo& knob, const Settings& settings) {
@@ -136,9 +149,12 @@ std::string Dimension::Value(double u) const {
     }
     u = (u - kSpecialShare) / (1.0 - kSpecialShare);
   }
-  const double x =
-      log ? std::exp(std::log(low) + u * (std::log(high) - std::log(low)))
-          : low + u * (high - low);
+  return At(log ? std::exp(std::log(low) + u * (std::log(high) - std::log(low)))
+                : low + u * (high - low));
+}
+
+std::string Dimension::At(double x) const {
+  x = std::clamp(x, low, high);
   if (power_of_two) {
     const double exponent =
         std::clamp(std::nearbyint(std::log2(x)), std::ceil(std::log2(low)),
@@ -150,6 +166,85 @@ std::string Dimension::Value(double u) const {
                   std::clamp(std::nearbyint(x), std::ceil(low), std::floor(high)));
   }
   return Format("%.6g", x);
+}
+
+bool Dimension::Position(const std::string& value, double* u) const {
+  if (!levels.empty()) {
+    for (size_t i = 0; i < levels.size(); ++i) {
+      if (SameValue(*knob, levels[i], value)) {
+        *u = (static_cast<double>(i) + 0.5) / static_cast<double>(levels.size());
+        return true;
+      }
+    }
+    return false;
+  }
+  for (size_t i = 0; i < specials.size(); ++i) {
+    if (SameValue(*knob, specials[i], value)) {
+      *u = kSpecialShare * (static_cast<double>(i) + 0.5) /
+           static_cast<double>(specials.size());
+      return true;
+    }
+  }
+  double x = 0;
+  if (!ParseDouble(value, &x) || knob->IsSpecial(value)) {
+    return false;
+  }
+  x = std::clamp(x, low, high);
+  double r = log ? (std::log(x) - std::log(low)) / (std::log(high) - std::log(low))
+                 : (x - low) / (high - low);
+  r = std::clamp(r, 0.0, kBelowOne);
+  *u = InRange(*this, r);
+  return true;
+}
+
+std::vector<Move> Moves(const Dimension& dimension, const Settings& current) {
+  const KnobInfo& knob = *dimension.knob;
+  const Settings::const_iterator found = current.find(knob.name);
+  const bool has = found != current.end();
+  std::vector<Move> moves;
+  const std::function<void(const std::string&, int)> add =
+      [&](const std::string& value, int sign) {
+        if (has && SameValue(knob, found->second, value)) {
+          return;
+        }
+        for (const Move& move : moves) {
+          if (SameValue(knob, move.value, value)) {
+            return;
+          }
+        }
+        moves.push_back(Move{value, sign});
+      };
+  if (!dimension.levels.empty()) {
+    const std::vector<std::string>& levels = dimension.levels;
+    if (knob.kind == KnobKind::kBool) {
+      add("true", 1);
+      add("false", -1);
+      return moves;
+    }
+    size_t at = levels.size();
+    for (size_t i = 0; has && i < levels.size(); ++i) {
+      if (SameValue(knob, levels[i], found->second)) {
+        at = i;
+      }
+    }
+    const size_t start = at == levels.size() ? 0 : at + 1;
+    for (size_t step = 0; step < levels.size() && moves.size() < 2; ++step) {
+      add(levels[(start + step) % levels.size()], 0);
+    }
+    return moves;
+  }
+  double x = 0;
+  const bool number = has && !knob.IsSpecial(found->second) &&
+                      ParseDouble(found->second, &x);
+  if (!number) {
+    add(dimension.Value(InRange(dimension, 0.75)), 1);
+    add(dimension.Value(InRange(dimension, 0.25)), -1);
+    return moves;
+  }
+  const double step = (dimension.high - dimension.low) / 4.0;
+  add(dimension.At(dimension.log ? x * 4.0 : x + step), 1);
+  add(dimension.At(dimension.log ? x / 4.0 : x - step), -1);
+  return moves;
 }
 
 Space Space::Subspace(const std::vector<std::string>& names) const {
@@ -269,6 +364,34 @@ Settings ChangeAt(const Space& space, const Settings& current,
       continue;
     }
     const std::string value = dimension.Value(u[i]);
+    const Settings::const_iterator now = current.find(knob.name);
+    if (now != current.end() && SameValue(knob, now->second, value)) {
+      continue;
+    }
+    change[knob.name] = value;
+    merged[knob.name] = value;
+  }
+  return change;
+}
+
+Settings MoveChange(const Space& space, const Settings& current,
+                    const Settings& values) {
+  Settings change;
+  Settings merged = current;
+  for (const Dimension& dimension : space.dimensions) {
+    const KnobInfo& knob = *dimension.knob;
+    const Settings::const_iterator wanted = values.find(knob.name);
+    const bool opened = wanted == values.end() &&
+                        current.count(knob.name) == 0 && !knob.needs.empty() &&
+                        !Opens(knob, current);
+    if (wanted == values.end() && !opened) {
+      continue;
+    }
+    if (!Opens(knob, merged)) {
+      continue;
+    }
+    const std::string value =
+        wanted != values.end() ? wanted->second : Middle(dimension);
     const Settings::const_iterator now = current.find(knob.name);
     if (now != current.end() && SameValue(knob, now->second, value)) {
       continue;

@@ -13,14 +13,15 @@
 #include "file/file_util.h"
 #include "plugin/auto_tune/auto_tune.h"
 #include "plugin/auto_tune/auto_tune_db_impl.h"
+#include "plugin/auto_tune/auto_tune_test_util.h"
 #include "plugin/auto_tune/chain.h"
 #include "plugin/auto_tune/json.h"
-#include "plugin/auto_tune/methods.h"
 #include "plugin/auto_tune/prune.h"
 #include "plugin/auto_tune/recording.h"
 #include "plugin/auto_tune/settings.h"
 #include "plugin/auto_tune/space.h"
 #include "plugin/auto_tune/trial.h"
+#include "plugin/auto_tune/validate.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/db.h"
@@ -34,66 +35,31 @@
 namespace ROCKSDB_NAMESPACE {
 namespace auto_tune {
 
+using test_util::BloomOptions;
+using test_util::Defaults;
+using test_util::EventLog;
+using test_util::kBackgroundJobs;
+using test_util::kBlockCacheCapacity;
+using test_util::kBlockSize;
+using test_util::kBloomBits;
+using test_util::kCompression;
+using test_util::kDelayedWriteRate;
+using test_util::kFilterPolicy;
+using test_util::kHugePageSize;
+using test_util::kL0Trigger;
+using test_util::kOffpeak;
+using test_util::kPrefixExtractor;
+using test_util::kPrefixLength;
+using test_util::Knobs;
+using test_util::kUniversalSizeRatio;
+using test_util::kWriteBufferSize;
+using test_util::LiveKnobs;
+using test_util::ManualClock;
+using test_util::UnknownMachine;
+
 namespace {
 
-constexpr char kWriteBufferSize[] = "ColumnFamilyOptions.write_buffer_size";
-constexpr char kBackgroundJobs[] = "DBOptions.max_background_jobs";
-constexpr char kDelayedWriteRate[] = "DBOptions.delayed_write_rate";
-constexpr char kL0Trigger[] =
-    "ColumnFamilyOptions.level0_file_num_compaction_trigger";
-constexpr char kCompression[] = "ColumnFamilyOptions.compression";
-constexpr char kOffpeak[] = "DBOptions.daily_offpeak_time_utc";
-constexpr char kPrefixExtractor[] = "ColumnFamilyOptions.prefix_extractor";
-constexpr char kPrefixLength[] =
-    "ColumnFamilyOptions.prefix_extractor.NewFixedPrefixTransform.prefix_len";
-constexpr char kFilterPolicy[] =
-    "ColumnFamilyOptions.table_factory.BlockBasedTableOptions.filter_policy";
-constexpr char kBloomBits[] =
-    "ColumnFamilyOptions.table_factory.BlockBasedTableOptions.filter_policy."
-    "NewBloomFilterPolicy.bits_per_key";
-constexpr char kBlockSize[] =
-    "ColumnFamilyOptions.table_factory.BlockBasedTableOptions.block_size";
-constexpr char kBlockCacheCapacity[] =
-    "ColumnFamilyOptions.table_factory.BlockBasedTableOptions.block_cache."
-    "HyperClockCacheOptions.capacity";
-constexpr char kUniversalSizeRatio[] =
-    "AdvancedColumnFamilyOptions.compaction_options_universal.size_ratio";
-constexpr char kHugePageSize[] =
-    "AdvancedColumnFamilyOptions.memtable_huge_page_size";
-
 constexpr int kKeys = 2000;
-
-Machine UnknownMachine() { return Machine{0, 0, -1, -1}; }
-
-// Every live knob at its catalog default, with a 10-bit Bloom filter.
-Settings Defaults() {
-  Settings settings;
-  for (const KnobInfo& knob : KnobTable()) {
-    if (knob.has_default) {
-      settings[knob.name] = knob.default_value;
-    }
-  }
-  settings[kFilterPolicy] = "NewBloomFilterPolicy";
-  settings[kBloomBits] = "10";
-  return settings;
-}
-
-std::vector<const KnobInfo*> LiveKnobs() {
-  std::vector<const KnobInfo*> knobs;
-  for (size_t i = 0; i < NumLiveKnobs(); ++i) {
-    knobs.push_back(&KnobTable()[i]);
-  }
-  return knobs;
-}
-
-std::vector<const KnobInfo*> Knobs(const std::vector<std::string>& names) {
-  std::vector<const KnobInfo*> knobs;
-  for (const std::string& name : names) {
-    knobs.push_back(FindKnob(name));
-    EXPECT_NE(knobs.back(), nullptr) << name;
-  }
-  return knobs;
-}
 
 bool HasPair(const std::vector<std::pair<std::string, std::string>>& pairs,
              const std::string& first) {
@@ -142,121 +108,6 @@ std::string Key(int i) {
 }
 
 std::string Value(int i) { return std::string(100, static_cast<char>('a' + i % 26)); }
-
-TrialResult Measured(double throughput, double stall_share) {
-  TrialResult trial;
-  trial.outcome = TrialResult::Outcome::kMeasured;
-  trial.replay.operations = 1000000;
-  trial.replay.nanos = static_cast<uint64_t>(1e15 / throughput);
-  trial.stall_micros = static_cast<uint64_t>(
-      stall_share * static_cast<double>(trial.replay.nanos) / 1000.0);
-  return trial;
-}
-
-// Trials on a synthetic response surface: the throughput of a config is a
-// function of its knobs.
-class SurfaceRunner : public TrialRunner {
- public:
-  SurfaceRunner(Settings current, uint64_t budget,
-                std::function<double(const Settings&)> surface)
-      : current_(std::move(current)),
-        budget_(budget),
-        surface_(std::move(surface)) {}
-
-  const Settings& current() const override { return current_; }
-  uint64_t remaining() const override { return budget_ - results_.size(); }
-
-  std::vector<const TrialResult*> results() const override {
-    std::vector<const TrialResult*> out;
-    for (const std::unique_ptr<TrialResult>& result : results_) {
-      out.push_back(result.get());
-    }
-    return out;
-  }
-
-  Status Run(const Settings& change, const TrialResult** result) override {
-    *result = nullptr;
-    const std::string key = ChangeKey(change);
-    if (index_.count(key) > 0) {
-      *result = results_[index_[key]].get();
-      return Status::OK();
-    }
-    if (results_.empty() != change.empty()) {
-      return Status::InvalidArgument("the baseline comes first");
-    }
-    if (remaining() == 0) {
-      return Status::Incomplete("the trial budget is spent");
-    }
-    std::unique_ptr<TrialResult> trial(new TrialResult(
-        Measured(surface_(Merge(current_, change)), 0.0)));
-    trial->id = results_.size();
-    trial->change = change;
-    index_[key] = results_.size();
-    results_.push_back(std::move(trial));
-    *result = results_.back().get();
-    return Status::OK();
-  }
-
- private:
-  const Settings current_;
-  const uint64_t budget_;
-  const std::function<double(const Settings&)> surface_;
-  std::vector<std::unique_ptr<TrialResult>> results_;
-  std::map<std::string, size_t> index_;
-};
-
-class EventLog : public AutoTuneListener {
- public:
-  void OnEvent(const std::string& name, const std::string& json) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    events_.emplace_back(name, json);
-  }
-  size_t Count(const std::string& name) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return static_cast<size_t>(
-        std::count_if(events_.begin(), events_.end(),
-                      [&](const std::pair<std::string, std::string>& event) {
-                        return event.first == name;
-                      }));
-  }
-  std::string Last(const std::string& name) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (size_t i = events_.size(); i > 0; --i) {
-      if (events_[i - 1].first == name) {
-        return events_[i - 1].second;
-      }
-    }
-    return "";
-  }
-
- private:
-  mutable std::mutex mutex_;
-  std::vector<std::pair<std::string, std::string>> events_;
-};
-
-class ManualClock : public SystemClockWrapper {
- public:
-  ManualClock() : SystemClockWrapper(SystemClock::Default()) {}
-  static const char* kClassName() { return "ManualClock"; }
-  const char* Name() const override { return kClassName(); }
-  uint64_t NowMicros() override { return now_.load(); }
-  uint64_t NowNanos() override { return now_.load() * 1000; }
-  void Advance(std::chrono::microseconds by) {
-    now_.fetch_add(static_cast<uint64_t>(by.count()));
-  }
-
- private:
-  std::atomic<uint64_t> now_{1000000};
-};
-
-Options BloomOptions() {
-  Options options;
-  options.create_if_missing = true;
-  BlockBasedTableOptions table;
-  table.filter_policy.reset(NewBloomFilterPolicy(10));
-  options.table_factory.reset(NewBlockBasedTableFactory(table));
-  return options;
-}
 
 }  // namespace
 
@@ -464,109 +315,6 @@ TEST(PruneTest, PolicyAndConditionsDropKnobs) {
       Kept(Prune(current, mixed, UnknownMachine(), 0.05), kUniversalSizeRatio));
 }
 
-TEST(ObjectiveTest, AWinnerIsFasterAndStallsNoMore) {
-  const Objective objective{0.05, 0.01};
-  const TrialResult baseline = Measured(1e6, 0.0);
-  EXPECT_TRUE(objective.Beats(Measured(1.06e6, 0.0), baseline));
-  EXPECT_FALSE(objective.Beats(Measured(1.04e6, 0.0), baseline));
-  EXPECT_TRUE(objective.Beats(Measured(1.06e6, 0.009), baseline));
-  EXPECT_FALSE(objective.Beats(Measured(1.06e6, 0.02), baseline));
-  TrialResult capped = Measured(2e6, 0.0);
-  capped.outcome = TrialResult::Outcome::kCapped;
-  EXPECT_FALSE(objective.Beats(capped, baseline));
-  EXPECT_EQ(objective.Score(capped), 2e6);
-}
-
-TEST(MethodsTest, BuiltInMethodsByName) {
-  std::unique_ptr<KnobSelector> selector;
-  ASSERT_OK(NewKnobSelector("all", &selector));
-  EXPECT_STREQ(selector->Name(), "all");
-  EXPECT_TRUE(NewKnobSelector("lasso2", &selector).IsInvalidArgument());
-  std::unique_ptr<Tuner> tuner;
-  ASSERT_OK(NewTuner("random", &tuner));
-  EXPECT_STREQ(tuner->Name(), "random");
-  EXPECT_TRUE(NewTuner("annealing", &tuner).IsInvalidArgument());
-
-  std::unique_ptr<Tuning> chain;
-  AutoTuneOptions options;
-  ASSERT_OK(NewChainTuning(options, &chain));
-  const std::vector<std::function<void(AutoTuneOptions*)>> invalid = {
-      [](AutoTuneOptions* o) { o->trial_budget = 0; },
-      [](AutoTuneOptions* o) { o->selection_share = 1.5; },
-      [](AutoTuneOptions* o) { o->prune_share = -0.1; },
-      [](AutoTuneOptions* o) { o->top_knobs = -1; },
-      [](AutoTuneOptions* o) { o->trial_time_cap = 0.9; },
-      [](AutoTuneOptions* o) { o->min_improvement = -0.01; },
-      [](AutoTuneOptions* o) { o->selector = "none"; },
-      [](AutoTuneOptions* o) { o->tuner = "none"; },
-  };
-  for (size_t i = 0; i < invalid.size(); ++i) {
-    SCOPED_TRACE("case " + std::to_string(i));
-    AutoTuneOptions bad;
-    invalid[i](&bad);
-    EXPECT_TRUE(NewChainTuning(bad, &chain).IsInvalidArgument());
-    EXPECT_EQ(chain, nullptr);
-  }
-}
-
-TEST(MethodsTest, AllSelectorRanksEveryCandidate) {
-  const Space space = BuildSpace(Knobs({kWriteBufferSize, kBackgroundJobs}),
-                                 Defaults(), UnknownMachine(),
-                                 ValidationPolicy{false});
-  SurfaceRunner trials(Defaults(), 5,
-                       [](const Settings&) { return 1e6; });
-  std::unique_ptr<KnobSelector> selector;
-  ASSERT_OK(NewKnobSelector("all", &selector));
-  MethodContext context;
-  context.space = &space;
-  context.trials = &trials;
-  std::vector<RankedKnob> ranked;
-  ASSERT_OK(selector->Select(context, &ranked));
-  ASSERT_EQ(ranked.size(), 2u);
-  EXPECT_EQ(ranked[0].knob, kWriteBufferSize);
-  EXPECT_EQ(ranked[1].knob, kBackgroundJobs);
-  EXPECT_TRUE(trials.results().empty());
-}
-
-TEST(MethodsTest, RandomTunerSpendsItsBudgetOnDistinctValidChanges) {
-  const Settings current = Defaults();
-  const Space space = BuildSpace(
-      Knobs({kWriteBufferSize, kBackgroundJobs, kL0Trigger, kBloomBits}),
-      current, UnknownMachine(), ValidationPolicy{false});
-  // Best at write_buffer_size 256 MiB, better with more background jobs.
-  SurfaceRunner trials(current, 31, [](const Settings& s) {
-    const double buffer = std::stod(s.at(kWriteBufferSize));
-    const double jobs = std::stod(s.at(kBackgroundJobs));
-    const double distance = std::abs(std::log2(buffer / 268435456.0));
-    return 1e6 * (1.0 + 1.0 / (1.0 + distance)) * (1.0 + jobs / 64.0);
-  });
-  const TrialResult* baseline = nullptr;
-  ASSERT_OK(trials.Run(Settings(), &baseline));
-  const Objective objective;
-  MethodContext context;
-  context.space = &space;
-  context.trials = &trials;
-  context.objective = &objective;
-  context.machine = UnknownMachine();
-  context.policy = ValidationPolicy{false};
-  context.budget = 30;
-  context.seed = 42;
-  std::unique_ptr<Tuner> tuner;
-  ASSERT_OK(NewTuner("random", &tuner));
-  ASSERT_OK(tuner->Tune(context));
-  const std::vector<const TrialResult*> results = trials.results();
-  ASSERT_EQ(results.size(), 31u);
-  std::set<std::string> seen;
-  double best = 0;
-  for (const TrialResult* trial : results) {
-    EXPECT_TRUE(seen.insert(ChangeKey(trial->change)).second);
-    EXPECT_TRUE(Runnable(Validate(current, trial->change, context.machine,
-                                  context.policy)));
-    best = std::max(best, trial->throughput());
-  }
-  EXPECT_GT(best, baseline->throughput() * 1.3);
-}
-
 class TrialTest : public testing::Test {
  protected:
   TrialTest()
@@ -640,6 +388,9 @@ class TrialTest : public testing::Test {
     setup.policy = ValidationPolicy{false};
     setup.budget = budget;
     setup.cancel = &cancel_;
+    // These tests are not about the cap; a tiny replay can take 1.25x the
+    // baseline's time on a busy machine.
+    setup.time_cap = 1000.0;
     return setup;
   }
 
@@ -795,6 +546,40 @@ TEST_F(TrialTest, CallbacksRunForEveryTrial) {
             std::string::npos);
 }
 
+TEST_F(TrialTest, RepeatsMeasureAChangeAgain) {
+  std::unique_ptr<TrialRunner> trials;
+  ASSERT_OK(NewSnapshotTrialRunner(MakeSetup(4), &trials));
+  const TrialResult* baseline = nullptr;
+  ASSERT_OK(trials->Run(Settings(), &baseline));
+  const Settings change{{kWriteBufferSize, "8388608"}};
+  const TrialResult* first = nullptr;
+  ASSERT_OK(trials->Run(change, &first));
+  const TrialResult* again = nullptr;
+  ASSERT_OK(trials->Repeat(change, &again));
+  EXPECT_NE(again, first);
+  EXPECT_TRUE(again->repeat);
+  EXPECT_FALSE(first->repeat);
+  EXPECT_EQ(again->change, first->change);
+  EXPECT_EQ(again->outcome, TrialResult::Outcome::kMeasured) << again->error;
+  EXPECT_EQ(trials->remaining(), 1u);
+  const TrialResult* found = nullptr;
+  ASSERT_OK(trials->Run(change, &found));
+  EXPECT_EQ(found, first);
+
+  const TrialResult* refused = nullptr;
+  ASSERT_OK(trials->Run(Settings{{kDelayedWriteRate, "0"}}, &refused));
+  const TrialResult* refused_again = nullptr;
+  ASSERT_OK(trials->Repeat(Settings{{kDelayedWriteRate, "0"}}, &refused_again));
+  EXPECT_EQ(refused_again, refused);
+
+  const TrialResult* base_again = nullptr;
+  ASSERT_OK(trials->Repeat(Settings(), &base_again));
+  EXPECT_TRUE(base_again->repeat);
+  EXPECT_EQ(trials->remaining(), 0u);
+  EXPECT_TRUE(trials->Repeat(change, &found).IsIncomplete());
+  EXPECT_EQ(trials->results().size(), 5u);
+}
+
 TEST_F(TrialTest, BranchesLinkTablesAndGetObjectsOfTheirOwn) {
   ASSERT_OK(BranchSnapshot(fs_.get(), Snapshot(), Trials()));
   std::vector<std::string> files;
@@ -910,7 +695,12 @@ class ChainTest : public testing::Test {
 };
 
 TEST_F(ChainTest, TunesAWindowFromShiftToReport) {
+  tuning_.memory_limit = uint64_t{4} << 30;
   ASSERT_OK(AutoTuneDB::Open(options_, tuning_, dbname_, &db_));
+  Settings live;
+  ASSERT_OK(ReadSettings(db_.get(), db_->DefaultColumnFamily(), &live));
+  const uint64_t held = MemoryBudget(live);
+  ASSERT_GT(held, 0u);
   for (int i = 0; i < kKeys; ++i) {
     ASSERT_OK(db_->Put(WriteOptions(), Key(i), Value(i)));
   }
@@ -937,10 +727,18 @@ TEST_F(ChainTest, TunesAWindowFromShiftToReport) {
   EXPECT_NE(report.find("\"baseline\""), std::string::npos);
   EXPECT_NE(report.find("\"pruning\""), std::string::npos);
   EXPECT_NE(report.find("\"status\":\"OK\""), std::string::npos);
+  EXPECT_NE(report.find("\"trial_memory_bytes\":" +
+                        std::to_string(tuning_.memory_limit - held)),
+            std::string::npos)
+      << report;
   const size_t trials = events_->Count("trial");
   EXPECT_GE(trials, 1u);
+  EXPECT_GE(events_->Count("trial_started"),
+            static_cast<size_t>(before_trial_.load()));
+  EXPECT_LE(events_->Count("trial_started"), trials);
   EXPECT_GE(static_cast<size_t>(before_trial_.load()), 1u);
-  EXPECT_LE(before_trial_.load(), tuning_.trial_budget);
+  EXPECT_LE(before_trial_.load(),
+            tuning_.trial_budget + 2 * (tuning_.confirm_trials - 1));
   EXPECT_NE(status.last_tuning.find("\"baseline\""), std::string::npos);
   ASSERT_OK(db_->Get(ReadOptions(), Key(kKeys + 999), &value));
   EXPECT_TRUE(

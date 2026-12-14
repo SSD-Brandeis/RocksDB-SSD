@@ -979,6 +979,21 @@ TEST_F(KnobValidateTest, RulesTheChangeDoesNotTouchAreLeftToTheApplication) {
             1u);
 }
 
+TEST_F(KnobValidateTest, MemoryBudgetCountsMemtablesAndCaches) {
+  const std::string size = "ColumnFamilyOptions.write_buffer_size";
+  const std::string number =
+      "AdvancedColumnFamilyOptions.max_write_buffer_number";
+  const uint64_t memtables =
+      std::stoull(current_.at(size)) * std::stoull(current_.at(number));
+  const uint64_t base = MemoryBudget(current_);
+  ASSERT_GT(base, memtables);
+  Settings one = current_;
+  one[size] = std::to_string(256 * kMB);
+  one[number] = "1";
+  EXPECT_EQ(MemoryBudget(one), base - memtables + 256 * kMB);
+  EXPECT_EQ(MemoryBudget(Settings{}), 0u);
+}
+
 TEST_F(KnobValidateTest, PolicyAndMachineChangeSeverity) {
   const Settings doc = {{kBbt + "super_block_alignment_size", "4096"},
                         {kBbt + "block_size", "8192"}};

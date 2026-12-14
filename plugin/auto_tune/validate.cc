@@ -196,6 +196,12 @@ double RowCacheBytes(RuleEnv& env) {
   return 0;
 }
 
+double MemoryUse(RuleEnv& env) {
+  return env.Number(Cf("write_buffer_size")) *
+             env.Number(Acf("max_write_buffer_number")) +
+         BlockCacheBytes(env) + RowCacheBytes(env);
+}
+
 // The rules of src/llsm/validation/rules/ that read a live knob, and the
 // tuner's own policy. Each keeps the Python rule's code.
 std::vector<Rule>* BuildRules() {
@@ -547,10 +553,7 @@ std::vector<Rule>* BuildRules() {
        {Bbt("block_cache"), Db("row_cache")},
        Always,
        [](RuleEnv& e) {
-         const double memtables = e.Number(Cf("write_buffer_size")) *
-                                  e.Number(Acf("max_write_buffer_number"));
-         return memtables + BlockCacheBytes(e) + RowCacheBytes(e) <=
-                e.MemoryBytes() * kMemoryBudget;
+         return MemoryUse(e) <= e.MemoryBytes() * kMemoryBudget;
        }});
   r.push_back({"open-files-exceed-limit",
                Effect::kRewritten,
@@ -1010,6 +1013,17 @@ class Checker {
 };
 
 }  // namespace
+
+uint64_t MemoryBudget(const Settings& settings) {
+  const Settings none;
+  const Machine machine{};
+  RuleEnv env(settings, none, machine);
+  const double bytes = MemoryUse(env);
+  if (env.unknown() || !(bytes > 0)) {
+    return 0;
+  }
+  return static_cast<uint64_t>(bytes);
+}
 
 Machine Machine::Detect() {
   Machine machine{};

@@ -1,0 +1,177 @@
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <map>
+
+#include "plugin/auto_tune/methods/methods.h"
+#include "util/random.h"
+
+namespace ROCKSDB_NAMESPACE {
+namespace auto_tune {
+
+namespace {
+
+// A group whose move changes the score by at least 5% is split.
+const double kMatters = std::log(1.05);
+constexpr double kUnknown = std::numeric_limits<double>::quiet_NaN();
+
+struct Effects {
+  // Log score against the baseline after the up and the down move (for a
+  // choice: its first and second other level).
+  double up = kUnknown;
+  double down = kUnknown;
+  bool measured = false;
+
+  double size() const {
+    double out = 0.0;
+    if (!std::isnan(up)) {
+      out = std::max(out, std::abs(up));
+    }
+    if (!std::isnan(down)) {
+      out = std::max(out, std::abs(down));
+    }
+    return out;
+  }
+};
+
+// The plan's step 2: each knob group moved up, then down, against the
+// current options; every group that changes the score splits into its
+// knobs, each moved up and down. Groups are screened in a random order, so
+// a budget too small for all of them is not spent on the same ones every
+// time.
+class GroupScreening : public KnobSelector {
+ public:
+  const char* Name() const override { return "group_screening"; }
+
+  Status Select(const MethodContext& context,
+                std::vector<RankedKnob>* ranked) override {
+    const Space& space = *context.space;
+    const Settings& current = context.trials->current();
+    *ranked = Unranked(space);
+    const double base = context.baseline == nullptr
+                            ? kUnknown
+                            : Response(*context.objective, *context.baseline);
+    if (std::isnan(base)) {
+      return Status::InvalidArgument("group screening needs a baseline");
+    }
+    std::vector<std::string> order;
+    std::map<std::string, std::vector<size_t>> members;
+    std::vector<std::vector<Move>> moves(space.dimensions.size());
+    for (size_t i = 0; i < space.dimensions.size(); ++i) {
+      const KnobInfo& knob = *space.dimensions[i].knob;
+      const std::string group = knob.group.empty() ? knob.name : knob.group;
+      if (members[group].empty()) {
+        order.push_back(group);
+      }
+      members[group].push_back(i);
+      moves[i] = Moves(space.dimensions[i], current);
+    }
+    Random64 random(context.seed);
+    for (size_t i = order.size(); i > 1; --i) {
+      std::swap(order[i - 1], order[random.Uniform(i)]);
+    }
+
+    MethodTrials trials(context);
+    std::map<std::string, Effects> groups;
+    std::vector<Effects> knobs(space.dimensions.size());
+    Status s;
+    const std::function<Status(const std::vector<size_t>&, int, double*)>
+        move = [&](const std::vector<size_t>& dimensions, int which,
+                   double* effect) {
+          Settings values;
+          for (size_t i : dimensions) {
+            const Move* chosen = Pick(moves[i], which);
+            if (chosen != nullptr) {
+              values[space.dimensions[i].knob->name] = chosen->value;
+            }
+          }
+          if (values.empty()) {
+            return Status::OK();
+          }
+          const TrialResult* result = nullptr;
+          Settings kept;
+          Status status = RunMoves(context, &trials, values, &result, &kept);
+          if (status.ok() && result != nullptr) {
+            *effect = Response(*context.objective, *result) - base;
+          }
+          return status;
+        };
+
+    for (size_t g = 0; s.ok() && g < order.size(); ++g) {
+      Effects& effects = groups[order[g]];
+      s = move(members[order[g]], 1, &effects.up);
+      if (s.ok()) {
+        s = move(members[order[g]], -1, &effects.down);
+      }
+      effects.measured = s.ok();
+    }
+    std::vector<std::string> split;
+    for (const std::string& group : order) {
+      if (groups[group].measured && groups[group].size() >= kMatters &&
+          members[group].size() > 1) {
+        split.push_back(group);
+      }
+    }
+    std::stable_sort(split.begin(), split.end(),
+                     [&](const std::string& a, const std::string& b) {
+                       return groups[a].size() > groups[b].size();
+                     });
+    for (size_t g = 0; s.ok() && g < split.size(); ++g) {
+      for (size_t i : members[split[g]]) {
+        s = move({i}, 1, &knobs[i].up);
+        if (s.ok()) {
+          s = move({i}, -1, &knobs[i].down);
+        }
+        if (!s.ok()) {
+          break;
+        }
+        knobs[i].measured = true;
+      }
+    }
+
+    for (size_t i = 0; i < space.dimensions.size(); ++i) {
+      const KnobInfo& knob = *space.dimensions[i].knob;
+      const std::string group = knob.group.empty() ? knob.name : knob.group;
+      const Effects& own = members[group].size() == 1 ? groups[group] : knobs[i];
+      RankedKnob& out = (*ranked)[i];
+      if (own.measured) {
+        out.importance = own.size();
+        out.direction = knob.kind == KnobKind::kChoice
+                            ? 0
+                            : Direction(own.up, own.down);
+      } else if (groups[group].measured) {
+        out.importance = groups[group].size() /
+                         static_cast<double>(members[group].size());
+        out.direction = knob.kind == KnobKind::kChoice
+                            ? 0
+                            : Direction(groups[group].up, groups[group].down);
+      }
+    }
+    SortRanked(ranked);
+    return s;
+  }
+
+ private:
+  // The move a group move of `which` (+1 up, -1 down) takes for one knob: a
+  // number's or boolean's move of that sign, a choice's first or second other
+  // level.
+  static const Move* Pick(const std::vector<Move>& moves, int which) {
+    for (size_t i = 0; i < moves.size(); ++i) {
+      if (moves[i].sign == which ||
+          (moves[i].sign == 0 && (which > 0 ? i == 0 : i == 1))) {
+        return &moves[i];
+      }
+    }
+    return nullptr;
+  }
+};
+
+}  // namespace
+
+std::unique_ptr<KnobSelector> NewGroupScreening() {
+  return std::unique_ptr<KnobSelector>(new GroupScreening());
+}
+
+}  // namespace auto_tune
+}  // namespace ROCKSDB_NAMESPACE

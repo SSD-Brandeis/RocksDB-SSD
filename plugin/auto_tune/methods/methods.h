@@ -1,0 +1,152 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "plugin/auto_tune/auto_tune.h"
+#include "plugin/auto_tune/space.h"
+#include "plugin/auto_tune/trial.h"
+#include "plugin/auto_tune/validate.h"
+#include "rocksdb/status.h"
+
+namespace ROCKSDB_NAMESPACE {
+namespace auto_tune {
+
+// What a tuning optimizes, and what a winner must not break.
+struct Objective {
+  // A winner's throughput beats the current options' by at least this share.
+  double min_improvement = 0.05;
+  // A winner's share of time in write stalls exceeds the current options' by
+  // at most this.
+  double stall_slack = 0.01;
+
+  // Higher is better; zero for a trial that was not measured.
+  double Score(const TrialResult& trial) const { return trial.throughput(); }
+  // Whether `trial` may replace the options `baseline` measured.
+  bool Beats(const TrialResult& trial, const TrialResult& baseline) const;
+  // The same over repeated trials of each: every trial of the candidate
+  // replayed to the end, the geometric mean of its scores beats the
+  // baseline's by min_improvement, and its mean stall share is within
+  // stall_slack of the baseline's.
+  bool Beats(const std::vector<const TrialResult*>& trials,
+             const std::vector<const TrialResult*>& baselines) const;
+};
+
+// The log of a trial's score: what the methods model. NaN when the trial did
+// not replay; a capped trial counts with the rate it reached.
+double Response(const Objective& objective, const TrialResult& trial);
+
+struct MethodContext {
+  // The candidate knobs, as dimensions.
+  const Space* space = nullptr;
+  TrialRunner* trials = nullptr;
+  const Objective* objective = nullptr;
+  Machine machine{};
+  ValidationPolicy policy{};
+  // Trials the method may run; the runner's own budget also stops it.
+  uint64_t budget = 0;
+  uint64_t seed = 0;
+  // The trial of the current options, run before any method.
+  const TrialResult* baseline = nullptr;
+  // JSON of the window's profile and of the tree its snapshot holds, for
+  // methods that describe the window to someone (the "callback" selector).
+  std::string profile;
+  std::string tree;
+  AutoTuneKnobRanker* ranker = nullptr;
+};
+
+// Runs a method's trials and stops it at its budget.
+class MethodTrials {
+ public:
+  explicit MethodTrials(const MethodContext& context) : context_(context) {}
+
+  // Runs `change` (see TrialRunner::Run). An empty change is the baseline.
+  // Incomplete once the method's budget or the runner's is spent.
+  Status Run(const Settings& change, const TrialResult** result);
+  // Trials of this method that replayed.
+  uint64_t used() const { return used_; }
+  bool spent() const {
+    return used_ >= context_.budget || context_.trials->remaining() == 0;
+  }
+
+ private:
+  const MethodContext& context_;
+  uint64_t used_ = 0;
+};
+
+struct RankedKnob {
+  std::string knob;
+  double importance = 0.0;
+  // +1 when raising the knob helps, -1 when lowering it does, 0 unknown.
+  int direction = 0;
+};
+
+// Ranks the candidate knobs by how much they matter for the window, running
+// trials if it needs them.
+class KnobSelector {
+ public:
+  virtual ~KnobSelector() = default;
+  virtual const char* Name() const = 0;
+  virtual Status Select(const MethodContext& context,
+                        std::vector<RankedKnob>* ranked) = 0;
+};
+
+// Searches the selected knobs for better options by running trials. The
+// trials it and the selector ran are in context.trials->results().
+class Tuner {
+ public:
+  virtual ~Tuner() = default;
+  virtual const char* Name() const = 0;
+  virtual Status Tune(const MethodContext& context) = 0;
+};
+
+// Built in:
+//   all                       every candidate, in the space's order; no trials
+//   random                    the candidates in a random order; no trials
+//   group_screening           each knob group moved up, then down; the groups
+//                             that change the score split knob by knob, both
+//                             directions
+//   plackett_burman           a Plackett-Burman design of each knob at its
+//                             current value and one move; knobs share columns
+//                             when the budget has fewer runs than knobs
+//   plackett_burman_foldover  the same with its foldover (twice the runs)
+//   lasso                     a Latin hypercube sample, ranked by the lasso's
+//                             coefficients (lambda by cross-validation)
+//   callback                  AutoTuneOptions::knob_ranker ranks them
+Status NewKnobSelector(const std::string& name,
+                       std::unique_ptr<KnobSelector>* selector);
+// Built in: "random" (random search), "gp_bo" (Bayesian optimization with a
+// Gaussian process and expected improvement).
+Status NewTuner(const std::string& name, std::unique_ptr<Tuner>* tuner);
+
+// One file each under selectors/ and tuners/; registry.cc maps the names.
+std::unique_ptr<KnobSelector> NewAllSelector();
+std::unique_ptr<KnobSelector> NewGroupScreening();
+std::unique_ptr<KnobSelector> NewPlackettBurman(bool foldover);
+std::unique_ptr<KnobSelector> NewLassoSelector();
+std::unique_ptr<KnobSelector> NewRandomSelector();
+std::unique_ptr<KnobSelector> NewCallbackSelector();
+std::unique_ptr<Tuner> NewRandomTuner();
+std::unique_ptr<Tuner> NewGpBoTuner();
+
+// Runs the change that sets the knobs in `values` (MoveChange). When
+// validation refuses it, the knobs its errors name stay at their current
+// values and it runs again. *kept is what ran; *result is nullptr when nothing
+// was left to change.
+Status RunMoves(const MethodContext& context, MethodTrials* trials,
+                Settings values, const TrialResult** result, Settings* kept);
+
+// The direction that helps a number or a boolean from the effects (log
+// scores against the baseline, NaN when unknown) of its up and down moves;
+// 0 when neither is known or they are equal.
+int Direction(double up, double down);
+
+// Every dimension of `space` as a knob of importance zero, in its order.
+std::vector<RankedKnob> Unranked(const Space& space);
+// Most important first; equal ones keep their order.
+void SortRanked(std::vector<RankedKnob>* ranked);
+
+}  // namespace auto_tune
+}  // namespace ROCKSDB_NAMESPACE

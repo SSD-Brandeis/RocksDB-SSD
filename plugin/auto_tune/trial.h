@@ -45,6 +45,8 @@ struct TrialResult {
   };
 
   uint64_t id = 0;
+  // A repeat of an earlier trial of the same change (TrialRunner::Repeat).
+  bool repeat = false;
   Settings change;
   Outcome outcome = Outcome::kFailed;
   std::string error;
@@ -70,6 +72,9 @@ struct TrialResult {
 
 const char* OutcomeName(TrialResult::Outcome outcome);
 
+// Writes a change as a JSON object of knob names to values.
+void WriteChange(const Settings& change, JsonWriter* json);
+
 // The text a change is remembered by: its knobs and values in order.
 std::string ChangeKey(const Settings& change);
 
@@ -89,6 +94,11 @@ class TrialRunner {
   // Returns Incomplete once the budget is spent and Aborted when cancelled;
   // *result is then nullptr.
   virtual Status Run(const Settings& change, const TrialResult** result) = 0;
+
+  // Runs a change that ran before once more, as a trial of its own (to tell
+  // a real gain from noise). Run still returns the first result. A change
+  // that never ran, or did not replay, is Run instead.
+  virtual Status Repeat(const Settings& change, const TrialResult** result) = 0;
 
   // Trials that may still replay.
   virtual uint64_t remaining() const = 0;
@@ -117,6 +127,8 @@ struct TrialSetup {
   const std::atomic<bool>* cancel = nullptr;
   // Called before each replay (e.g. to drop the page cache).
   std::function<void()> before_trial;
+  // Called before each replay with the trial's id, change and repeat.
+  std::function<void(const TrialResult&)> on_start;
   // Called with each new result.
   std::function<void(const TrialResult&)> on_trial;
 };

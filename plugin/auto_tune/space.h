@@ -35,7 +35,29 @@ struct Dimension {
   std::vector<std::string> specials;
 
   std::string Value(double u) const;
+  // The value nearest to `x` in the range, rounded as Value rounds.
+  std::string At(double x) const;
+  // A u whose Value is `value`: the middle of a level's or a special's share,
+  // or its place in the range (clipped to it). False when `value` is none of
+  // them.
+  bool Position(const std::string& value, double* u) const;
 };
+
+// A value a screening tries for a knob, from its current value.
+struct Move {
+  std::string value;
+  // +1 a larger value (or true), -1 a smaller one (or false), 0 another
+  // choice.
+  int sign = 0;
+};
+
+// The moves of a knob from `current`: for a number, x4 and /4 on a log range
+// or a quarter of the range up and down on a linear one, clipped to the range
+// (from a special or missing value, the range's quarter points); for a
+// boolean, the other value; for a choice, the next two levels after the
+// current one. A move to the current value is left out; up moves first.
+std::vector<Move> Moves(const Dimension& dimension,
+                        const Settings& current);
 
 struct Space {
   std::vector<Dimension> dimensions;
@@ -62,6 +84,13 @@ Space BuildSpace(const std::vector<const KnobInfo*>& knobs,
 // knobs with the values before it.
 Settings ChangeAt(const Space& space, const Settings& current,
                   const std::vector<double>& u);
+
+// The change that sets the knobs in `values` (dimensions of `space`), in the
+// space's order. A knob is left out when its value equals the current one or
+// its conditions do not hold with the values before it; a factory parameter
+// the change opens that has no value gets the middle of its range.
+Settings MoveChange(const Space& space, const Settings& current,
+                    const Settings& values);
 
 // A random change that validation accepts: drawn, and the knobs named in
 // errors drawn again, up to `rounds` times. Returns Incomplete with the last

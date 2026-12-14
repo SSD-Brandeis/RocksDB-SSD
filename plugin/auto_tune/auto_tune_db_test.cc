@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -82,16 +83,24 @@ class FakeTuning : public Tuning {
     bool wait_for_cancel = false;
     std::atomic<bool> running{false};
     std::atomic<int> finished{0};
+    // Run on the live database in each tuning, e.g. to change an option.
+    std::function<Status(DB*)> act;
   };
 
   explicit FakeTuning(std::shared_ptr<Shared> shared)
       : shared_(std::move(shared)) {}
 
-  Status Run(const Window& window, DB* /*live*/,
+  Status Run(const Window& window, DB* live,
              const std::atomic<bool>& cancel, std::string* report) override {
     {
       std::lock_guard<std::mutex> lock(shared_->mutex);
       shared_->windows.push_back(window);
+    }
+    if (shared_->act) {
+      Status s = shared_->act(live);
+      if (!s.ok()) {
+        return s;
+      }
     }
     shared_->running.store(true);
     if ((shared_->wait_for_release || shared_->wait_for_cancel) &&
@@ -175,6 +184,21 @@ class AutoTuneDBTest : public testing::Test {
     std::string value;
     db_->Get(ReadOptions(), "after-tuning", &value).PermitUncheckedError();
   }
+
+  void Requests(int n) {
+    for (int i = 0; i < n; ++i) {
+      ASSERT_OK(db_->Put(WriteOptions(), "key" + std::to_string(i), "v"));
+    }
+  }
+
+  // A tuning that makes the live database's write buffers 8 MiB.
+  void ShrinkBuffersInTheTuning() {
+    fake_->act = [](DB* live) {
+      return live->SetOptions({{"write_buffer_size", "8388608"}});
+    };
+  }
+
+  uint64_t BufferSize() { return db_->GetOptions().write_buffer_size; }
 
   // Replays a window's recording on a copy of its snapshot.
   std::map<std::string, std::string> Replayed(const Window& window,
@@ -370,6 +394,87 @@ TEST_F(AutoTuneDBTest, TuningsStopAtThePhaseLimit) {
   status = tuned()->GetAutoTuneStatus();
   EXPECT_EQ(status.state, AutoTuneState::kRecording);
   EXPECT_EQ(status.windows, 2u);
+}
+
+TEST_F(AutoTuneDBTest, TheWatchPutsBackAChangeThatSlowsTheDatabase) {
+  tuning_.max_tunings_per_phase = 1;
+  tuning_.watch_windows = 2;
+  ShrinkBuffersInTheTuning();
+  Open();
+  const uint64_t before = BufferSize();
+  ASSERT_OK(tuned()->NotifyShift());
+  Requests(100);
+  EndWindowAndWait();
+  EXPECT_EQ(BufferSize(), 8388608u);
+  AutoTuneStatus status = tuned()->GetAutoTuneStatus();
+  EXPECT_EQ(status.state, AutoTuneState::kWatching);
+  EXPECT_NE(events_->last("watch").find("\"decision\":\"watching\""),
+            std::string::npos);
+
+  Requests(10);
+  EndWindowAndWait();
+  EXPECT_EQ(BufferSize(), before);
+  status = tuned()->GetAutoTuneStatus();
+  EXPECT_EQ(status.reverts, 1u);
+  EXPECT_EQ(status.state, AutoTuneState::kIdle);
+  const std::string watch = events_->last("watch");
+  EXPECT_NE(watch.find("\"decision\":\"reverted\""), std::string::npos);
+  EXPECT_NE(watch.find("\"applied\":true"), std::string::npos) << watch;
+}
+
+TEST_F(AutoTuneDBTest, TheWatchKeepsAChangeThatHoldsUp) {
+  tuning_.max_tunings_per_phase = 1;
+  tuning_.watch_windows = 2;
+  ShrinkBuffersInTheTuning();
+  Open();
+  ASSERT_OK(tuned()->NotifyShift());
+  Requests(100);
+  EndWindowAndWait();
+  Requests(150);
+  EndWindowAndWait();
+  EXPECT_EQ(tuned()->GetAutoTuneStatus().state, AutoTuneState::kWatching);
+  Requests(150);
+  EndWindowAndWait();
+  EXPECT_EQ(BufferSize(), 8388608u);
+  const AutoTuneStatus status = tuned()->GetAutoTuneStatus();
+  EXPECT_EQ(status.reverts, 0u);
+  EXPECT_EQ(status.state, AutoTuneState::kIdle);
+  EXPECT_NE(events_->last("watch").find("\"decision\":\"kept\""),
+            std::string::npos);
+}
+
+TEST_F(AutoTuneDBTest, WithAKeepLevelAChangeMustShowItHelps) {
+  tuning_.max_tunings_per_phase = 1;
+  tuning_.watch_windows = 2;
+  tuning_.keep_level = 0.5;
+  ShrinkBuffersInTheTuning();
+  Open();
+  const uint64_t before = BufferSize();
+  ASSERT_OK(tuned()->NotifyShift());
+  Requests(100);
+  EndWindowAndWait();
+  Requests(90);
+  EndWindowAndWait();
+  Requests(90);
+  EndWindowAndWait();
+  EXPECT_EQ(BufferSize(), before);
+  EXPECT_NE(events_->last("watch").find("not shown to help"),
+            std::string::npos);
+}
+
+TEST_F(AutoTuneDBTest, AShiftEndsTheWatchAndKeepsTheChange) {
+  tuning_.max_tunings_per_phase = 1;
+  tuning_.watch_windows = 3;
+  ShrinkBuffersInTheTuning();
+  Open();
+  ASSERT_OK(tuned()->NotifyShift());
+  Requests(100);
+  EndWindowAndWait();
+  ASSERT_OK(tuned()->NotifyShift());
+  EXPECT_EQ(BufferSize(), 8388608u);
+  EXPECT_EQ(tuned()->GetAutoTuneStatus().state, AutoTuneState::kRecording);
+  const std::string watch = events_->last("watch");
+  EXPECT_NE(watch.find("\"why\":\"shift\""), std::string::npos) << watch;
 }
 
 TEST_F(AutoTuneDBTest, RequestsTheRecorderSkipsAreCounted) {
