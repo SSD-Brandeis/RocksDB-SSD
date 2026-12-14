@@ -1,0 +1,77 @@
+#pragma once
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "plugin/auto_tune/knobs.h"
+#include "plugin/auto_tune/settings.h"
+#include "plugin/auto_tune/validate.h"
+#include "rocksdb/status.h"
+
+namespace ROCKSDB_NAMESPACE {
+
+class Random64;
+
+namespace auto_tune {
+
+class JsonWriter;
+
+// The values a tuner may give one knob, as a function of a number in [0, 1).
+// The same rules as the LLSM sampler (src/llsm/sampling/space.py).
+struct Dimension {
+  static constexpr double kSpecialShare = 0.2;
+  static constexpr double kLogRatio = 16.0;
+
+  const KnobInfo* knob = nullptr;
+  // Choices and booleans, drawn evenly.
+  std::vector<std::string> levels;
+  // Numbers: the range, on a log scale when it spans kLogRatio or more, and
+  // the special values, drawn kSpecialShare of the time.
+  double low = 0.0;
+  double high = 0.0;
+  bool log = false;
+  bool power_of_two = false;
+  std::vector<std::string> specials;
+
+  std::string Value(double u) const;
+};
+
+struct Space {
+  std::vector<Dimension> dimensions;
+  // Knobs left out, and why.
+  std::vector<std::pair<std::string, std::string>> fixed;
+  // Choices and special values left out, as "knob=value", and why.
+  std::vector<std::pair<std::string, std::string>> excluded;
+
+  // The dimensions of the named knobs, in this space's order.
+  Space Subspace(const std::vector<std::string>& names) const;
+  void WriteJson(JsonWriter* json) const;
+};
+
+// The dimensions of `knobs` on a database holding `current`. A choice or
+// special value that validation refuses as the only change is left out.
+// Dimensions come in an order where a factory precedes its parameters.
+Space BuildSpace(const std::vector<const KnobInfo*>& knobs,
+                 const Settings& current, const Machine& machine,
+                 const ValidationPolicy& policy);
+
+// The change that puts every dimension at its value for `u` (one number per
+// dimension). A knob is left out when its value equals the current one, or
+// when the choice it needs or that opens it does not hold for the current
+// knobs with the values before it.
+Settings ChangeAt(const Space& space, const Settings& current,
+                  const std::vector<double>& u);
+
+// A random change that validation accepts: drawn, and the knobs named in
+// errors drawn again, up to `rounds` times. Returns Incomplete with the last
+// draw in *change if none was accepted.
+Status DrawChange(const Space& space, const Settings& current,
+                  const Machine& machine, const ValidationPolicy& policy,
+                  int rounds, Random64* random, Settings* change);
+
+// A number in [0, 1).
+double Unit(Random64* random);
+
+}  // namespace auto_tune
+}  // namespace ROCKSDB_NAMESPACE

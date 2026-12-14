@@ -1,0 +1,465 @@
+#include "plugin/auto_tune/trial.h"
+
+#include <chrono>
+
+#include "cache/lru_cache.h"
+#include "cache/sharded_cache.h"
+#include "file/file_util.h"
+#include "plugin/auto_tune/auto_tune_db_impl.h"
+#include "plugin/auto_tune/json.h"
+#include "plugin/auto_tune/recording.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
+#include "rocksdb/rate_limiter.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/table.h"
+#include "rocksdb/write_buffer_manager.h"
+#include "util/cast_util.h"
+#include "util/string_util.h"
+
+namespace ROCKSDB_NAMESPACE {
+namespace auto_tune {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr uint64_t kCopyBufferBytes = 1 << 20;
+
+uint64_t NanosSince(Clock::time_point start) {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() -
+                                                           start)
+          .count());
+}
+
+bool Linked(const std::string& name) {
+  return EndsWith(name, ".sst") || EndsWith(name, ".blob");
+}
+
+bool Skipped(const std::string& name) {
+  return name == "." || name == ".." || name == "LOCK" ||
+         name.rfind("LOG", 0) == 0;
+}
+
+// A new, empty cache of the same kind and size.
+Status CopyCache(const std::shared_ptr<Cache>& cache,
+                 std::shared_ptr<Cache>* copy) {
+  if (cache == nullptr) {
+    copy->reset();
+    return Status::OK();
+  }
+  const std::string name = cache->Name();
+  if (name == "LRUCache") {
+    lru_cache::LRUCache* lru =
+        static_cast_with_check<lru_cache::LRUCache>(cache.get());
+    LRUCacheOptions options;
+    options.capacity = cache->GetCapacity();
+    options.num_shard_bits = lru->GetNumShardBits();
+    options.strict_capacity_limit = cache->HasStrictCapacityLimit();
+    options.high_pri_pool_ratio = lru->GetHighPriPoolRatio();
+    *copy = options.MakeSharedCache();
+    return Status::OK();
+  }
+  if (name == "AutoHyperClockCache" || name == "FixedHyperClockCache") {
+    // A fixed cache's entry charge cannot be read back; the copy sizes its
+    // table automatically.
+    HyperClockCacheOptions options(
+        cache->GetCapacity(), 0,
+        static_cast_with_check<ShardedCacheBase>(cache.get())
+            ->GetNumShardBits(),
+        cache->HasStrictCapacityLimit());
+    *copy = options.MakeSharedCache();
+    return Status::OK();
+  }
+  return Status::NotSupported("trials cannot copy a cache of this kind", name);
+}
+
+RateLimiter::Mode ModeOf(RateLimiter* limiter) {
+  const bool reads = limiter->IsRateLimited(RateLimiter::OpType::kRead);
+  const bool writes = limiter->IsRateLimited(RateLimiter::OpType::kWrite);
+  if (reads && writes) {
+    return RateLimiter::Mode::kAllIo;
+  }
+  return reads ? RateLimiter::Mode::kReadsOnly : RateLimiter::Mode::kWritesOnly;
+}
+
+void WriteChange(const Settings& change, JsonWriter* json) {
+  json->BeginObject();
+  for (const std::pair<const std::string, std::string>& entry : change) {
+    json->Key(entry.first).String(entry.second);
+  }
+  json->EndObject();
+}
+
+class SnapshotTrialRunner : public TrialRunner {
+ public:
+  SnapshotTrialRunner(const TrialSetup& setup, Settings current)
+      : setup_(setup), current_(std::move(current)) {}
+
+  ~SnapshotTrialRunner() override {
+    DeleteTree(setup_.fs.get(), setup_.dir).PermitUncheckedError();
+  }
+
+  const Settings& current() const override { return current_; }
+
+  uint64_t remaining() const override {
+    return setup_.budget > replays_ ? setup_.budget - replays_ : 0;
+  }
+
+  std::vector<const TrialResult*> results() const override {
+    std::vector<const TrialResult*> out;
+    out.reserve(results_.size());
+    for (const std::unique_ptr<TrialResult>& result : results_) {
+      out.push_back(result.get());
+    }
+    return out;
+  }
+
+  Status Run(const Settings& requested,
+             const TrialResult** result) override {
+    *result = nullptr;
+    const Settings change = CompleteChange(current_, requested);
+    const std::map<std::string, size_t>::const_iterator found =
+        index_.find(ChangeKey(change));
+    if (found != index_.end()) {
+      *result = results_[found->second].get();
+      return Status::OK();
+    }
+    if (Cancelled()) {
+      return Status::Aborted("trials cancelled");
+    }
+    if (results_.empty() && !change.empty()) {
+      return Status::InvalidArgument(
+          "the first trial is the baseline, the empty change");
+    }
+    std::unique_ptr<TrialResult> trial(new TrialResult());
+    trial->id = results_.size();
+    trial->change = change;
+    trial->issues =
+        Validate(current_, change, setup_.machine, setup_.policy);
+    Change rendered;
+    if (!Runnable(trial->issues)) {
+      trial->outcome = TrialResult::Outcome::kInvalid;
+      return Keep(std::move(trial), result);
+    }
+    Status s = RenderChange(current_, change, &rendered);
+    if (!s.ok()) {
+      trial->outcome = TrialResult::Outcome::kInvalid;
+      trial->error = s.ToString();
+      return Keep(std::move(trial), result);
+    }
+    if (remaining() == 0) {
+      return Status::Incomplete("the trial budget is spent");
+    }
+    ++replays_;
+    s = Trial(rendered, trial.get());
+    if (!s.ok()) {
+      return s;
+    }
+    if (trial->outcome == TrialResult::Outcome::kCancelled) {
+      return Status::Aborted("trials cancelled");
+    }
+    if (results_.empty() &&
+        trial->outcome == TrialResult::Outcome::kMeasured) {
+      cap_nanos_ = static_cast<uint64_t>(
+          static_cast<double>(trial->replay.nanos) * setup_.time_cap);
+    }
+    return Keep(std::move(trial), result);
+  }
+
+ private:
+  bool Cancelled() const {
+    return setup_.cancel != nullptr && setup_.cancel->load();
+  }
+
+  Status Keep(std::unique_ptr<TrialResult> trial,
+              const TrialResult** result) {
+    index_[ChangeKey(trial->change)] = results_.size();
+    results_.push_back(std::move(trial));
+    *result = results_.back().get();
+    if (setup_.on_trial) {
+      setup_.on_trial(**result);
+    }
+    return Status::OK();
+  }
+
+  // Runs one trial into *trial. Fails only when no trial can run (the
+  // snapshot cannot be branched, opened or replayed from).
+  Status Trial(const Change& rendered, TrialResult* trial) {
+    FileSystem* fs = setup_.fs.get();
+    const Clock::time_point start = Clock::now();
+    Options options;
+    Status s = TrialOptions(setup_.live, &options);
+    if (s.ok()) {
+      s = DeleteTree(fs, setup_.dir);
+    }
+    if (s.ok()) {
+      s = BranchSnapshot(fs, setup_.snapshot, setup_.dir);
+    }
+    std::unique_ptr<DB> db;
+    if (s.ok()) {
+      s = DB::Open(options, setup_.dir, &db);
+    }
+    std::unique_ptr<RecordingReader> reader;
+    if (s.ok()) {
+      s = RecordingReader::Open(setup_.fs, setup_.recording, &reader);
+    }
+    if (!s.ok()) {
+      Close(std::move(db));
+      return s;
+    }
+    trial->open_nanos = NanosSince(start);
+
+    s = ApplyChange(db.get(), db->DefaultColumnFamily(), trial->change,
+                    rendered, &trial->apply);
+    if (!s.ok() || !trial->apply.AllHeld()) {
+      trial->outcome = s.ok() ? TrialResult::Outcome::kRewritten
+                              : TrialResult::Outcome::kRejected;
+      trial->error = s.ToString();
+      Close(std::move(db));
+      return Status::OK();
+    }
+    if (setup_.before_trial) {
+      setup_.before_trial();
+    }
+    Statistics* statistics = options.statistics.get();
+    statistics->Reset().PermitUncheckedError();
+    ReplayOptions replay;
+    replay.limit = std::chrono::nanoseconds(cap_nanos_);
+    replay.cancel = setup_.cancel;
+    replay.time_kinds = true;
+    s = Replay(db.get(), reader.get(), replay, &trial->replay);
+    trial->stall_micros = statistics->getTickerCount(STALL_MICROS);
+    trial->compaction_read_bytes =
+        statistics->getTickerCount(COMPACT_READ_BYTES);
+    trial->compaction_write_bytes =
+        statistics->getTickerCount(COMPACT_WRITE_BYTES);
+    trial->flush_write_bytes = statistics->getTickerCount(FLUSH_WRITE_BYTES);
+    if (trial->replay.cancelled) {
+      trial->outcome = TrialResult::Outcome::kCancelled;
+    } else if (!s.ok()) {
+      trial->outcome = TrialResult::Outcome::kFailed;
+      trial->error = s.ToString();
+    } else if (trial->replay.mismatches > 0) {
+      trial->outcome = TrialResult::Outcome::kWrongResults;
+    } else if (trial->replay.truncated) {
+      trial->outcome = TrialResult::Outcome::kCapped;
+    } else {
+      trial->outcome = TrialResult::Outcome::kMeasured;
+    }
+    Close(std::move(db));
+    return Status::OK();
+  }
+
+  void Close(std::unique_ptr<DB> db) {
+    if (db != nullptr) {
+      CancelAllBackgroundWork(db.get(), true);
+      db->Close().PermitUncheckedError();
+      db.reset();
+    }
+    DeleteTree(setup_.fs.get(), setup_.dir).PermitUncheckedError();
+  }
+
+  const TrialSetup setup_;
+  const Settings current_;
+  std::vector<std::unique_ptr<TrialResult>> results_;
+  std::map<std::string, size_t> index_;
+  uint64_t replays_ = 0;
+  uint64_t cap_nanos_ = 0;
+};
+
+}  // namespace
+
+double TrialResult::throughput() const {
+  return measured() ? replay.throughput() : 0.0;
+}
+
+double TrialResult::stall_share() const {
+  return replay.nanos == 0 ? 0.0
+                           : static_cast<double>(stall_micros) * 1000.0 /
+                                 static_cast<double>(replay.nanos);
+}
+
+void TrialResult::WriteJson(JsonWriter* json) const {
+  json->BeginObject();
+  json->Key("id").Uint(id);
+  json->Key("outcome").String(OutcomeName(outcome));
+  json->Key("change");
+  WriteChange(change, json);
+  if (!error.empty()) {
+    json->Key("error").String(error);
+  }
+  if (!issues.empty()) {
+    json->Key("issues");
+    WriteIssuesJson(issues, json);
+  }
+  if (!apply.calls.empty()) {
+    json->Key("apply");
+    apply.WriteJson(json);
+  }
+  if (replay.requests > 0) {
+    json->Key("throughput").Double(throughput());
+    json->Key("requests").Uint(replay.requests);
+    json->Key("operations").Uint(replay.operations);
+    json->Key("nanos").Uint(replay.nanos);
+    json->Key("read_nanos").Uint(replay.read_nanos);
+    json->Key("scan_nanos").Uint(replay.scan_nanos);
+    json->Key("write_nanos").Uint(replay.write_nanos);
+    json->Key("mismatches").Uint(replay.mismatches);
+    json->Key("stall_micros").Uint(stall_micros);
+    json->Key("stall_share").Double(stall_share());
+    json->Key("compaction_read_bytes").Uint(compaction_read_bytes);
+    json->Key("compaction_write_bytes").Uint(compaction_write_bytes);
+    json->Key("flush_write_bytes").Uint(flush_write_bytes);
+    json->Key("open_nanos").Uint(open_nanos);
+  }
+  json->EndObject();
+}
+
+const char* OutcomeName(TrialResult::Outcome outcome) {
+  switch (outcome) {
+    case TrialResult::Outcome::kMeasured:
+      return "measured";
+    case TrialResult::Outcome::kCapped:
+      return "capped";
+    case TrialResult::Outcome::kInvalid:
+      return "invalid";
+    case TrialResult::Outcome::kRejected:
+      return "rejected";
+    case TrialResult::Outcome::kRewritten:
+      return "rewritten";
+    case TrialResult::Outcome::kWrongResults:
+      return "wrong-results";
+    case TrialResult::Outcome::kFailed:
+      return "failed";
+    case TrialResult::Outcome::kCancelled:
+      return "cancelled";
+  }
+  return "unknown";
+}
+
+std::string ChangeKey(const Settings& change) {
+  std::string key;
+  for (const std::pair<const std::string, std::string>& entry : change) {
+    key += entry.first;
+    key += '=';
+    key += entry.second;
+    key += '\n';
+  }
+  return key;
+}
+
+IOStatus BranchSnapshot(FileSystem* fs, const std::string& snapshot,
+                        const std::string& dir) {
+  IOStatus io = fs->CreateDir(dir, IOOptions(), nullptr);
+  std::vector<std::string> children;
+  if (io.ok()) {
+    io = fs->GetChildren(snapshot, IOOptions(), &children, nullptr);
+  }
+  for (size_t i = 0; io.ok() && i < children.size(); ++i) {
+    const std::string& name = children[i];
+    if (Skipped(name)) {
+      continue;
+    }
+    const std::string source = snapshot + "/" + name;
+    const std::string target = dir + "/" + name;
+    if (Linked(name)) {
+      io = fs->LinkFile(source, target, IOOptions(), nullptr);
+      if (!io.IsNotSupported()) {
+        continue;
+      }
+    }
+    io = CopyFile(fs, source, Temperature::kUnknown, target,
+                  Temperature::kUnknown, 0, false, nullptr, kCopyBufferBytes);
+  }
+  return io;
+}
+
+Status TrialOptions(DB* live, Options* options) {
+  *options = live->GetOptions(live->DefaultColumnFamily());
+  Options& o = *options;
+  const BlockBasedTableOptions* table =
+      o.table_factory == nullptr
+          ? nullptr
+          : o.table_factory->GetOptions<BlockBasedTableOptions>();
+  if (table == nullptr) {
+    return Status::NotSupported("trials need the block-based table format");
+  }
+  if (table->persistent_cache != nullptr) {
+    return Status::NotSupported("trials cannot copy a persistent cache");
+  }
+  BlockBasedTableOptions copy = *table;
+  Status s = CopyCache(table->block_cache, &copy.block_cache);
+  if (s.ok()) {
+    o.table_factory.reset(NewBlockBasedTableFactory(copy));
+    s = CopyCache(o.row_cache, &o.row_cache);
+  }
+  if (s.ok()) {
+    s = CopyCache(o.blob_cache, &o.blob_cache);
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  if (o.rate_limiter != nullptr) {
+    o.rate_limiter.reset(NewGenericRateLimiter(
+        o.rate_limiter->GetBytesPerSecond(), 100 * 1000, 10,
+        ModeOf(o.rate_limiter.get())));
+  }
+  if (o.write_buffer_manager != nullptr) {
+    // Without the live one's cache charging or stalling, which cannot be
+    // read back.
+    o.write_buffer_manager = std::make_shared<WriteBufferManager>(
+        o.write_buffer_manager->buffer_size());
+  }
+  o.statistics = CreateDBStatistics();
+  o.listeners.clear();
+  o.sst_file_manager.reset();
+  o.info_log.reset();
+  o.wal_filter = nullptr;
+  o.db_log_dir.clear();
+  o.wal_dir.clear();
+  o.db_paths.clear();
+  o.cf_paths.clear();
+  o.create_if_missing = false;
+  o.create_missing_column_families = false;
+  o.error_if_exists = false;
+  o.avoid_flush_during_recovery = true;
+  return Status::OK();
+}
+
+Status NewSnapshotTrialRunner(const TrialSetup& setup,
+                              std::unique_ptr<TrialRunner>* runner) {
+  runner->reset();
+  if (setup.live == nullptr || setup.fs == nullptr || setup.dir.empty()) {
+    return Status::InvalidArgument("trials need a database and a directory");
+  }
+  if (setup.time_cap < 1.0) {
+    return Status::InvalidArgument("the trial time cap must be at least 1");
+  }
+  DBOptions db_options;
+  db_options.env = setup.live->GetEnv();
+  std::vector<std::string> families;
+  Status s = DB::ListColumnFamilies(db_options, setup.snapshot, &families);
+  if (s.ok() && families.size() != 1) {
+    s = Status::NotSupported(
+        "trials support only a database with the default column family alone");
+  }
+  Options probe;
+  if (s.ok()) {
+    s = TrialOptions(setup.live, &probe);
+  }
+  Settings current;
+  if (s.ok()) {
+    s = ReadSettings(setup.live, setup.live->DefaultColumnFamily(), &current);
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  runner->reset(new SnapshotTrialRunner(setup, std::move(current)));
+  return Status::OK();
+}
+
+}  // namespace auto_tune
+}  // namespace ROCKSDB_NAMESPACE
