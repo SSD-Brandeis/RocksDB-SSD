@@ -109,6 +109,7 @@ class RecordingIterator : public Iterator {
     }
   }
 
+  using Iterator::Refresh;
   Status Refresh(const Snapshot* snapshot) override {
     Request request(db_);
     if (request.writer() != nullptr) {

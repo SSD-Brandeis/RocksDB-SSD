@@ -418,10 +418,10 @@ Status ApplyChange(DB* db, ColumnFamilyHandle* column_family,
       call = [&](const std::string& name, const std::string& arguments,
                  const std::function<Status()>& run) {
         const uint64_t begin = clock->NowNanos();
-        Status s = run();
+        Status status = run();
         result->calls.push_back(
-            {name, arguments, s, clock->NowNanos() - begin});
-        return s;
+            {name, arguments, status, clock->NowNanos() - begin});
+        return status;
       };
 
   if (!rendered.db_options.empty()) {
