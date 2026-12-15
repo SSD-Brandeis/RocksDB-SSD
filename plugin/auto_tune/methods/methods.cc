@@ -12,8 +12,29 @@ namespace {
 
 constexpr int kMoveRounds = 10;
 constexpr int kDrawRounds = 100;
+constexpr double kMostRepaidShare = 0.5;
 
 }  // namespace
+
+double Objective::RepayNanos(const TrialResult& trial) const {
+  if (!(debt_rate > 0.0)) {
+    return 0.0;
+  }
+  const double added = static_cast<double>(trial.debt_end_bytes) -
+                       static_cast<double>(trial.debt_start_bytes);
+  return added / debt_rate * 1e9;
+}
+
+double Objective::Score(const TrialResult& trial) const {
+  const double rate = trial.throughput();
+  if (!(rate > 0.0) || !(debt_rate > 0.0)) {
+    return rate;
+  }
+  const double nanos = static_cast<double>(trial.replay.nanos);
+  const double counted =
+      std::max(nanos + RepayNanos(trial), nanos * (1.0 - kMostRepaidShare));
+  return rate * nanos / counted;
+}
 
 bool Objective::Beats(const TrialResult& trial,
                       const TrialResult& baseline) const {

@@ -24,6 +24,7 @@ namespace auto_tune {
 using test_util::Defaults;
 using test_util::kBackgroundJobs;
 using test_util::kBlockSize;
+using test_util::kDelayedWriteRate;
 using test_util::kBloomBits;
 using test_util::kL0Trigger;
 using test_util::kMaxBytesForLevelBase;
@@ -408,6 +409,67 @@ TEST(ObjectiveTest, RepeatedTrialsAreJudgedOnTheirGeometricMeans) {
   EXPECT_FALSE(objective.Beats({}, {&b1}));
 }
 
+TEST(ObjectiveTest, DebtCountsAsTheTimeToRepayIt) {
+  Objective objective{0.05, 0.01};
+  TrialResult indebted = Measured(1e6, 0.0);
+  indebted.debt_start_bytes = 1000;
+  indebted.debt_end_bytes = 1000 + 100000000;
+  EXPECT_EQ(objective.Score(indebted), 1e6);
+  EXPECT_EQ(objective.RepayNanos(indebted), 0.0);
+
+  objective.debt_rate = 1e8;
+  EXPECT_NEAR(objective.RepayNanos(indebted), 1e9, 1.0);
+  EXPECT_NEAR(objective.Score(indebted), 0.5e6, 1e-3);
+  EXPECT_TRUE(objective.Beats(Measured(0.6e6, 0.0), indebted));
+  EXPECT_FALSE(objective.Beats(indebted, Measured(0.6e6, 0.0)));
+
+  TrialResult repaying = Measured(1e6, 0.0);
+  repaying.debt_start_bytes = 100000000;
+  repaying.debt_end_bytes = 80000000;
+  EXPECT_NEAR(objective.Score(repaying), 1.25e6, 1e-3);
+  repaying.debt_end_bytes = 0;
+  EXPECT_NEAR(objective.Score(repaying), 2e6, 1e-3);
+
+  TrialResult capped = indebted;
+  capped.outcome = TrialResult::Outcome::kCapped;
+  EXPECT_NEAR(Response(objective, capped), std::log(0.5e6), 1e-9);
+  EXPECT_EQ(objective.Score(TrialResult()), 0.0);
+}
+
+TEST(SignalsTest, GroupsGetTheTimeTheyCanActOn) {
+  const Space space = BuildSpace(
+      Knobs({kBloomBits, kBlockSize, kWriteBufferSize, kBackgroundJobs,
+             kL0Trigger, kDelayedWriteRate}),
+      Defaults(), UnknownMachine(), ValidationPolicy{false});
+  TrialResult baseline = Measured(1e6, 0.0);
+  baseline.replay.read_nanos = 600000000;
+  baseline.replay.write_nanos = 300000000;
+  Objective objective{0.05, 0.01};
+  std::map<std::string, double> relevance =
+      GroupRelevance(space, baseline, objective);
+  EXPECT_EQ(relevance.size(), 6u);
+  EXPECT_NEAR(relevance["filters"], 0.6, 1e-9);
+  EXPECT_NEAR(relevance["data-block-format"], 0.6, 1e-9);
+  EXPECT_NEAR(relevance["memtable-size"], 0.3, 1e-9);
+  EXPECT_EQ(relevance["compaction-threads"], 0.0);
+  EXPECT_EQ(relevance["compaction-triggers"], 0.0);
+  EXPECT_EQ(relevance["write-stalls"], 0.0);
+
+  // L0 stalls three times as often as the memtables do, and the window adds
+  // a second's worth of debt.
+  baseline.stall_micros = 200000;
+  baseline.l0_stalls = 3;
+  baseline.memtable_stalls = 1;
+  baseline.debt_end_bytes = 100000000;
+  objective.debt_rate = 1e8;
+  relevance = GroupRelevance(space, baseline, objective);
+  EXPECT_NEAR(relevance["compaction-threads"], (0.15 + 1.0) / 2.0, 1e-9);
+  EXPECT_NEAR(relevance["compaction-triggers"], (0.15 + 1.0) / 2.0, 1e-9);
+  EXPECT_NEAR(relevance["write-stalls"], (0.15 + 1.0) / 2.0, 1e-9);
+  EXPECT_NEAR(relevance["memtable-size"], (0.3 - 0.15) / 2.0, 1e-9);
+  EXPECT_NEAR(relevance["filters"], 0.6 / 2.0, 1e-9);
+}
+
 TEST(MethodsTest, BuiltInMethodsByName) {
   for (const char* name :
        {"all", "random", "group_screening", "plackett_burman",
@@ -602,6 +664,43 @@ TEST(SelectorTest, GroupScreeningSplitsTheGroupsThatMatter) {
   // and subcompactions up. Subcompactions is at its minimum, so the group's
   // down move was already background jobs down.
   EXPECT_EQ(trials.replays(), 4u + 2u);
+}
+
+TEST(SelectorTest, GroupScreeningFollowsTheSignals) {
+  const Space space = BuildSpace(
+      Knobs({kBloomBits, kBlockSize, kWriteBufferSize, kBackgroundJobs,
+             kL0Trigger}),
+      Defaults(), UnknownMachine(), ValidationPolicy{false});
+  const std::map<std::string, double> relevance = {
+      {"memtable-size", 0.5},
+      {"compaction-triggers", 0.4},
+      {"filters", 0.3},
+      {"data-block-format", 0.2},
+      {"compaction-threads", 0.1}};
+  const std::vector<std::string> expected = {kWriteBufferSize, kL0Trigger,
+                                             kBloomBits};
+  const uint64_t seed = TimeSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  SurfaceRunner trials(
+      Defaults(), 7, [](const Settings&) { return 1e5; }, 0.0, seed);
+  Harness harness(space, &trials, 6, seed);
+  harness.context.relevance = &relevance;
+  std::unique_ptr<KnobSelector> selector;
+  ASSERT_OK(NewKnobSelector("group_screening", &selector));
+  std::vector<RankedKnob> ranked;
+  const Status s = selector->Select(harness.context, &ranked);
+  EXPECT_TRUE(s.ok() || s.IsIncomplete()) << s.ToString();
+  std::vector<const TrialResult*> screened;
+  for (const TrialResult* trial : trials.results()) {
+    if (!trial->change.empty() && trial->measured()) {
+      screened.push_back(trial);
+    }
+  }
+  ASSERT_EQ(screened.size(), 2 * expected.size());
+  for (size_t i = 0; i < screened.size(); ++i) {
+    EXPECT_EQ(screened[i]->change.count(expected[i / 2]), 1u)
+        << "trial " << i << " should move " << expected[i / 2];
+  }
 }
 
 TEST(SelectorTest, MorrisGroupsKnobsOnASmallBudget) {

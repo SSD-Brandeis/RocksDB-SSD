@@ -40,6 +40,7 @@ std::string Bbt(const char* name) {
 }
 
 const char kDbOpen[] = "db/db_impl/db_impl_open.cc";
+const char kMemtable[] = "db/memtable.cc";
 const char kColumnFamily[] = "db/column_family.cc";
 const char kDbImpl[] = "db/db_impl/db_impl.cc";
 const char kTableFactory[] =
@@ -247,9 +248,18 @@ double DictionaryBufferBytes(RuleEnv& env) {
   return flushes * flush + compactions * compaction;
 }
 
+// A memtable flushes once its arena passes write_buffer_size by more than 0.6
+// of a block, and holds at least one block (db/memtable.cc:295); an arena
+// block of 0 is write_buffer_size / 8 (db/column_family.cc:241).
+double MemtableBytes(RuleEnv& env) {
+  const double size = env.Number(Cf("write_buffer_size"));
+  const double set = env.Number(Acf("arena_block_size"));
+  const double block = set > 0 ? set : size / 8;
+  return std::max(size + 0.6 * block, block);
+}
+
 double MemoryUse(RuleEnv& env) {
-  return env.Number(Cf("write_buffer_size")) *
-             env.Number(Acf("max_write_buffer_number")) +
+  return MemtableBytes(env) * env.Number(Acf("max_write_buffer_number")) +
          BlockCacheBytes(env) + RowCacheBytes(env) +
          DictionaryBufferBytes(env);
 }
@@ -262,6 +272,20 @@ std::vector<Rule>* BuildRules() {
   std::vector<Rule>* rules = new std::vector<Rule>();
   std::vector<Rule>& r = *rules;
 
+  r.push_back({"arena-block-exceeds-write-buffer",
+               Effect::kRejected,
+               Provenance::kSource,
+               Ref(kMemtable, 241),
+               "arena_block_size <= write_buffer_size: a new memtable with a "
+               "larger arena block is already full, so every write switches "
+               "memtables",
+               {Acf("arena_block_size"), Cf("write_buffer_size")},
+               {},
+               [](RuleEnv& e) { return e.Number(Acf("arena_block_size")) > 0; },
+               [](RuleEnv& e) {
+                 return e.Number(Acf("arena_block_size")) <=
+                        e.Number(Cf("write_buffer_size"));
+               }});
   r.push_back({"unordered-write-excludes-successive-merges",
                Effect::kRejected,
                Provenance::kSource,
@@ -598,9 +622,11 @@ std::vector<Rule>* BuildRules() {
        Effect::kExceedsHardware,
        Provenance::kHardware,
        "",
-       "write_buffer_size * max_write_buffer_number + block cache + row cache "
-       "+ dictionary buffers <= 0.8 of the machine's memory",
-       {Cf("write_buffer_size"), Acf("max_write_buffer_number"),
+       "max(write_buffer_size + 0.6 arena block, arena block) * "
+       "max_write_buffer_number + block cache + row cache + dictionary "
+       "buffers <= 0.8 of the machine's memory",
+       {Cf("write_buffer_size"), Acf("arena_block_size"),
+        Acf("max_write_buffer_number"),
         Bbt("block_cache"), Db("row_cache"), Cf("compression"),
         Acf("compression_per_level"), Cf("bottommost_compression"),
         Cf("bottommost_compression_opts.enabled"),

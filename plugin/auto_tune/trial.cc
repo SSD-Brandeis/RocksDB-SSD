@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -35,6 +36,31 @@ constexpr std::chrono::milliseconds kWatchEvery{50};
 // Past the time cap, the replay stops by itself at its next request; the
 // watchdog steps in only for a request stuck longer (a stalled write).
 constexpr std::chrono::seconds kStuckGrace{1};
+
+uint64_t StallCount(const std::map<std::string, std::string>& stats,
+                    WriteStallCause cause) {
+  uint64_t total = 0;
+  for (WriteStallCondition condition :
+       {WriteStallCondition::kDelayed, WriteStallCondition::kStopped}) {
+    const std::map<std::string, std::string>::const_iterator found =
+        stats.find(WriteStallStatsMapKeys::CauseConditionCount(cause, condition));
+    if (found != stats.end()) {
+      total += ParseUint64(found->second);
+    }
+  }
+  return total;
+}
+
+void CountStalls(DB* db, TrialResult* trial) {
+  std::map<std::string, std::string> stats;
+  if (!db->GetMapProperty(DB::Properties::kCFWriteStallStats, &stats)) {
+    return;
+  }
+  trial->memtable_stalls = StallCount(stats, WriteStallCause::kMemtableLimit);
+  trial->l0_stalls = StallCount(stats, WriteStallCause::kL0FileCountLimit);
+  trial->pending_stalls =
+      StallCount(stats, WriteStallCause::kPendingCompactionBytes);
+}
 
 uint64_t NanosSince(Clock::time_point start) {
   return static_cast<uint64_t>(
@@ -183,7 +209,8 @@ class SnapshotTrialRunner : public TrialRunner {
   const Settings& current() const override { return current_; }
 
   uint64_t remaining() const override {
-    return setup_.budget > replays_ ? setup_.budget - replays_ : 0;
+    return kept_.empty() && setup_.budget > replays_ ? setup_.budget - replays_
+                                                     : 0;
   }
 
   std::vector<const TrialResult*> results() const override {
@@ -242,6 +269,9 @@ class SnapshotTrialRunner : public TrialRunner {
       trial->error = s.ToString();
       return Keep(std::move(trial), result);
     }
+    if (!kept_.empty()) {
+      return Status::Incomplete(kept_);
+    }
     if (remaining() == 0) {
       return Status::Incomplete("the trial budget is spent");
     }
@@ -249,9 +279,23 @@ class SnapshotTrialRunner : public TrialRunner {
     if (setup_.on_start) {
       setup_.on_start(*trial);
     }
+    trial->process_before_bytes = ResidentBytes();
+    trial->heap_before_bytes = HeapBytes();
+    if (results_.empty()) {
+      start_bytes_ = trial->process_before_bytes;
+    }
     s = Trial(rendered, trial.get());
+    trial->process_after_bytes = ResidentBytes();
+    trial->heap_after_bytes = HeapBytes();
     if (!s.ok()) {
       return s;
+    }
+    if (setup_.kept_limit > 0 && start_bytes_ > 0 &&
+        trial->process_after_bytes > start_bytes_ + setup_.kept_limit) {
+      kept_ = "trials stopped: after trial " + std::to_string(trial->id) +
+              " the process held " +
+              std::to_string(trial->process_after_bytes - start_bytes_) +
+              " bytes more than before the first";
     }
     if (trial->outcome == TrialResult::Outcome::kCancelled) {
       return Status::Aborted("trials cancelled");
@@ -307,6 +351,8 @@ class SnapshotTrialRunner : public TrialRunner {
       return s;
     }
     trial->open_nanos = NanosSince(start);
+    trial->debt_start_bytes =
+        DebtBytes(db.get(), options.level0_file_num_compaction_trigger);
 
     s = ApplyChange(db.get(), db->DefaultColumnFamily(), trial->change,
                     rendered, &trial->apply);
@@ -343,6 +389,9 @@ class SnapshotTrialRunner : public TrialRunner {
     trial->compaction_write_bytes =
         statistics->getTickerCount(COMPACT_WRITE_BYTES);
     trial->flush_write_bytes = statistics->getTickerCount(FLUSH_WRITE_BYTES);
+    trial->debt_end_bytes =
+        DebtBytes(db.get(), options.level0_file_num_compaction_trigger);
+    CountStalls(db.get(), trial);
     if (trial->replay.cancelled || Cancelled()) {
       trial->outcome = TrialResult::Outcome::kCancelled;
     } else if (watchdog.out_of_memory()) {
@@ -378,6 +427,9 @@ class SnapshotTrialRunner : public TrialRunner {
   std::map<std::string, size_t> index_;
   uint64_t replays_ = 0;
   uint64_t cap_nanos_ = 0;
+  uint64_t start_bytes_ = 0;
+  // Why no more trials run, once one left memory behind.
+  std::string kept_;
 };
 
 }  // namespace
@@ -426,11 +478,35 @@ void TrialResult::WriteJson(JsonWriter* json) const {
     json->Key("compaction_read_bytes").Uint(compaction_read_bytes);
     json->Key("compaction_write_bytes").Uint(compaction_write_bytes);
     json->Key("flush_write_bytes").Uint(flush_write_bytes);
+    json->Key("debt_start_bytes").Uint(debt_start_bytes);
+    json->Key("debt_end_bytes").Uint(debt_end_bytes);
+    json->Key("stalls")
+        .BeginObject()
+        .Key("memtable")
+        .Uint(memtable_stalls)
+        .Key("l0")
+        .Uint(l0_stalls)
+        .Key("pending_compaction")
+        .Uint(pending_stalls)
+        .EndObject();
     json->Key("open_nanos").Uint(open_nanos);
   }
   if (peak_resident_bytes > 0) {
     json->Key("resident_bytes").Uint(resident_bytes);
     json->Key("peak_resident_bytes").Uint(peak_resident_bytes);
+  }
+  if (process_after_bytes > 0) {
+    json->Key("process")
+        .BeginObject()
+        .Key("before_bytes")
+        .Uint(process_before_bytes)
+        .Key("after_bytes")
+        .Uint(process_after_bytes)
+        .Key("heap_before_bytes")
+        .Uint(heap_before_bytes)
+        .Key("heap_after_bytes")
+        .Uint(heap_after_bytes)
+        .EndObject();
   }
   json->EndObject();
 }
@@ -476,6 +552,43 @@ std::string ChangeKey(const Settings& change) {
     key += '\n';
   }
   return key;
+}
+
+uint64_t DebtBytes(DB* db, int trigger) {
+  uint64_t pending = 0;
+  uint64_t memtables = 0;
+  if (!db->GetIntProperty(DB::Properties::kEstimatePendingCompactionBytes,
+                          &pending)) {
+    pending = 0;
+  }
+  if (!db->GetIntProperty(DB::Properties::kCurSizeAllMemTables, &memtables)) {
+    memtables = 0;
+  }
+  uint64_t debt = pending + memtables;
+  const Options options = db->GetOptions(db->DefaultColumnFamily());
+  if (options.compaction_style != kCompactionStyleLevel) {
+    return debt;
+  }
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  if (meta.levels.empty()) {
+    return debt;
+  }
+  const LevelMetaData& l0 = meta.levels[0];
+  const int files = static_cast<int>(l0.files.size());
+  const bool hidden =
+      files >= trigger && files < options.level0_file_num_compaction_trigger &&
+      l0.size < options.max_bytes_for_level_base;
+  if (hidden) {
+    debt += l0.size;
+    for (size_t level = 1; level < meta.levels.size(); ++level) {
+      if (meta.levels[level].size > 0) {
+        debt += meta.levels[level].size;
+        break;
+      }
+    }
+  }
+  return debt;
 }
 
 IOStatus BranchSnapshot(FileSystem* fs, const std::string& snapshot,

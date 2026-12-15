@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,9 +25,17 @@ struct Objective {
   // A winner's share of time in write stalls exceeds the current options' by
   // at most this.
   double stall_slack = 0.01;
+  // The rate, in bytes per second, at which compaction debt is repaid
+  // (AutoTuneOptions::count_debt). Zero scores raw throughput.
+  double debt_rate = 0.0;
 
-  // Higher is better; zero for a trial that was not measured.
-  double Score(const TrialResult& trial) const { return trial.throughput(); }
+  // Higher is better; zero for a trial that was not measured. The trial's
+  // operations over its replay time plus RepayNanos, which counts at most
+  // half the replay time in its favour.
+  double Score(const TrialResult& trial) const;
+  // The time repaying the debt the trial added would take (negative when it
+  // repaid debt); zero when debt is not counted.
+  double RepayNanos(const TrialResult& trial) const;
   // Whether `trial` may replace the options `baseline` measured.
   bool Beats(const TrialResult& trial, const TrialResult& baseline) const;
   // The same over repeated trials of each: every trial of the candidate
@@ -58,6 +67,9 @@ struct MethodContext {
   std::string profile;
   std::string tree;
   AutoTuneKnobRanker* ranker = nullptr;
+  // GroupRelevance of the space; group_screening screens the groups in its
+  // order when it is set, else in a random order.
+  const std::map<std::string, double>* relevance = nullptr;
 };
 
 // Runs a method's trials and stops it at its budget.
@@ -154,6 +166,21 @@ std::unique_ptr<KnobSelector> NewScreenedSelector(
     std::unique_ptr<KnobSelector> screen, std::unique_ptr<KnobSelector> ranker);
 std::unique_ptr<Tuner> NewRandomTuner();
 std::unique_ptr<Tuner> NewGpBoTuner();
+
+// The share of the baseline's time, its replay plus Objective::RepayNanos,
+// each knob group of `space` can act on, by group (a knob without a group is
+// its own). Point-lookup, scan and read groups get the time of those
+// requests. Write groups get the write time not stalled by L0 or pending
+// compaction bytes. Compaction and compression groups, and the write-stall
+// limits, get only what compaction lags by: the stalls it caused and the time
+// to repay the debt the window added. Other groups get zero. Stall time is
+// split by the causes' stall counts.
+std::map<std::string, double> GroupRelevance(const Space& space,
+                                             const TrialResult& baseline,
+                                             const Objective& objective);
+
+// The group a knob is screened in: its knob tree group, or itself.
+std::string ScreeningGroup(const KnobInfo& knob);
 
 // Runs the change that sets the knobs in `values` (MoveChange). When
 // validation refuses it, the knobs its errors name stay at their current

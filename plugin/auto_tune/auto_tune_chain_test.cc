@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -23,6 +25,7 @@
 #include "plugin/auto_tune/space.h"
 #include "plugin/auto_tune/trial.h"
 #include "plugin/auto_tune/validate.h"
+#include "port/lang.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/db.h"
@@ -107,6 +110,16 @@ std::string Key(int i) {
   char key[16];
   snprintf(key, sizeof(key), "key%06d", i);
   return key;
+}
+
+// Sanitizers bring their own allocators (ASAN also keeps freed memory in
+// quarantine), so HeapBytes says nothing under them.
+bool HeapReadable() {
+#if defined(__SANITIZE_THREAD__)
+  return false;
+#else
+  return !kMustFreeHeapAllocations;
+#endif
 }
 
 std::string Value(int i) { return std::string(100, static_cast<char>('a' + i % 26)); }
@@ -425,6 +438,8 @@ TEST_F(TrialTest, BaselineReplaysTheWindowOnAnExactCopy) {
   EXPECT_GT(baseline->replay.scan_nanos, 0u);
   EXPECT_GT(baseline->replay.write_nanos, 0u);
   EXPECT_GT(baseline->throughput(), 0.0);
+  EXPECT_GT(baseline->debt_end_bytes, 0u);
+  EXPECT_GE(baseline->debt_end_bytes, baseline->debt_start_bytes);
   EXPECT_EQ(trials->remaining(), 2u);
 
   const TrialResult* again = nullptr;
@@ -432,6 +447,34 @@ TEST_F(TrialTest, BaselineReplaysTheWindowOnAnExactCopy) {
   EXPECT_EQ(again, baseline);
   EXPECT_EQ(trials->remaining(), 2u);
   EXPECT_EQ(trials->results().size(), 1u);
+}
+
+TEST_F(TrialTest, DebtCountsL0ThatARaisedTriggerHides) {
+  Options options = options_;
+  options.level0_file_num_compaction_trigger = 8;
+  options.disable_auto_compactions = true;
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dir_ + "/debt", &db));
+  Random random(301);
+  for (int file = 0; file < 3; ++file) {
+    for (int i = 0; i < 100; ++i) {
+      ASSERT_OK(db->Put(WriteOptions(), Key(file * 100 + i),
+                        random.RandomString(4096)));
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(meta.levels[0].files.size(), 3u);
+  const uint64_t l0 = meta.levels[0].size;
+  EXPECT_LT(DebtBytes(db.get(), 8), l0);
+  EXPECT_LT(DebtBytes(db.get(), 4), l0);
+  EXPECT_GE(DebtBytes(db.get(), 3), l0);
+  EXPECT_GE(DebtBytes(db.get(), 2), l0);
+  ASSERT_OK(db->SetOptions({{"level0_file_num_compaction_trigger", "2"}}));
+  EXPECT_GE(DebtBytes(db.get(), 2), l0);
+  EXPECT_GE(DebtBytes(db.get(), 8), l0);
+  ASSERT_OK(db->Close());
 }
 
 TEST_F(TrialTest, TheBaselineComesFirst) {
@@ -547,6 +590,94 @@ TEST_F(TrialTest, TrialsStopNearTheMemoryCeiling) {
   JsonWriter json;
   result->WriteJson(&json);
   EXPECT_NE(json.str().find("\"outcome\":\"memory\""), std::string::npos);
+}
+
+TEST_F(TrialTest, TrialsStopOnceOneKeepsMemory) {
+  std::vector<char> kept;
+  TrialSetup setup = MakeSetup(4);
+  setup.kept_limit = uint64_t{64} << 20;
+  setup.before_trial = [&]() {
+    if (kept.empty()) {
+      kept.assign(size_t{128} << 20, 'k');
+    }
+  };
+  std::unique_ptr<TrialRunner> trials;
+  ASSERT_OK(NewSnapshotTrialRunner(setup, &trials));
+  const TrialResult* baseline = nullptr;
+  ASSERT_OK(trials->Run(Settings(), &baseline));
+  EXPECT_EQ(baseline->outcome, TrialResult::Outcome::kMeasured)
+      << baseline->error;
+  EXPECT_GT(baseline->process_after_bytes,
+            baseline->process_before_bytes + setup.kept_limit);
+  if (HeapReadable()) {
+    EXPECT_GE(baseline->heap_after_bytes,
+              baseline->heap_before_bytes + kept.size());
+  }
+  EXPECT_EQ(trials->remaining(), 0u);
+  const TrialResult* next = nullptr;
+  const Status s = trials->Run({{kBloomBits, "12"}}, &next);
+  EXPECT_TRUE(s.IsIncomplete()) << s.ToString();
+  EXPECT_NE(s.ToString().find("after trial 0"), std::string::npos);
+  EXPECT_EQ(next, nullptr);
+  JsonWriter json;
+  baseline->WriteJson(&json);
+  EXPECT_NE(json.str().find("\"process\":{\"before_bytes\""),
+            std::string::npos);
+}
+
+TEST_F(TrialTest, AWriteHeavyTrialGivesBackItsHeap) {
+  const std::string recording = dir_ + "/writes.rec";
+  {
+    std::unique_ptr<RecordingWriter> writer;
+    ASSERT_OK(RecordingWriter::Create(fs_, recording, true, 0, &writer));
+    Random random(17);
+    for (int i = 0; i < 40000; ++i) {
+      writer->Put(static_cast<uint64_t>(i + 1), 0, Key(kKeys + 1000 + i),
+                  random.RandomString(1024));
+    }
+    ASSERT_OK(writer->Finish());
+  }
+  TrialSetup setup = MakeSetup(3);
+  setup.recording = recording;
+  std::unique_ptr<TrialRunner> trials;
+  ASSERT_OK(NewSnapshotTrialRunner(setup, &trials));
+  const TrialResult* result = nullptr;
+  ASSERT_OK(trials->Run(Settings(), &result));
+  ASSERT_EQ(result->outcome, TrialResult::Outcome::kMeasured) << result->error;
+  const Settings heavy = {
+      {"ColumnFamilyOptions.write_buffer_size", std::to_string(4 << 20)},
+      {"AdvancedColumnFamilyOptions.arena_block_size",
+       std::to_string(4 << 20)},
+      {"AdvancedColumnFamilyOptions.max_write_buffer_number", "8"},
+      {"DBOptions.max_background_jobs", "12"},
+      {"DBOptions.max_subcompactions", "4"},
+      {"ColumnFamilyOptions.compression_opts.parallel_threads", "4"},
+      {"ColumnFamilyOptions.level0_file_num_compaction_trigger", "2"},
+  };
+  for (int round = 0; round < 2; ++round) {
+    const TrialResult* trial = nullptr;
+    ASSERT_OK(round == 0 ? trials->Run(heavy, &trial)
+                         : trials->Repeat(heavy, &trial));
+    std::string issues;
+    for (const Issue& issue : trial->issues) {
+      issues += issue.code + " ";
+    }
+    ASSERT_TRUE(trial->measured()) << OutcomeName(trial->outcome) << " "
+                                   << trial->error << " " << issues;
+    EXPECT_GT(trial->flush_write_bytes, 0u);
+    const int64_t kept = static_cast<int64_t>(trial->heap_after_bytes) -
+                         static_cast<int64_t>(trial->heap_before_bytes);
+    fprintf(stderr,
+            "trial %d: heap before %" PRIu64 " after %" PRIu64
+            " resident before %" PRIu64 " after %" PRIu64 " peak %" PRIu64
+            "\n",
+            static_cast<int>(trial->id), trial->heap_before_bytes,
+            trial->heap_after_bytes, trial->process_before_bytes,
+            trial->process_after_bytes, trial->peak_resident_bytes);
+    if (HeapReadable()) {
+      EXPECT_LT(kept, int64_t{16} << 20);
+    }
+  }
 }
 
 TEST_F(TrialTest, AStalledTrialStopsAtTheCap) {
@@ -808,6 +939,10 @@ TEST_F(ChainTest, TunesAWindowFromShiftToReport) {
   EXPECT_NE(report.find("\"baseline\""), std::string::npos);
   EXPECT_NE(report.find("\"pruning\""), std::string::npos);
   EXPECT_NE(report.find("\"status\":\"OK\""), std::string::npos);
+  EXPECT_NE(report.find("\"objective\":{\"count_debt\":true"),
+            std::string::npos);
+  EXPECT_NE(report.find("\"relevance\":{"), std::string::npos);
+  EXPECT_NE(report.find("\"debt_added_bytes\""), std::string::npos);
   EXPECT_GT(Occurrences(report, "\"tuned\":true"), 5u);
   EXPECT_EQ(Occurrences(report, "\"tuned\":false"), 0u);
   const uint64_t ceiling = tuning_.memory_limit / 10 * 9;

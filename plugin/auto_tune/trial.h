@@ -65,6 +65,21 @@ struct TrialResult {
   // during it (zero where unknown).
   uint64_t resident_bytes = 0;
   uint64_t peak_resident_bytes = 0;
+  // The process's resident memory and allocator bytes in use (HeapBytes)
+  // before the branch opened and after its database closed and free memory
+  // was returned (zero where unknown).
+  uint64_t process_before_bytes = 0;
+  uint64_t process_after_bytes = 0;
+  uint64_t heap_before_bytes = 0;
+  uint64_t heap_after_bytes = 0;
+  // The branch's compaction debt (DebtBytes) when it opened, before the
+  // change, and when the replay ended.
+  uint64_t debt_start_bytes = 0;
+  uint64_t debt_end_bytes = 0;
+  // Write stall conditions RocksDB entered during the trial, by cause.
+  uint64_t memtable_stalls = 0;
+  uint64_t l0_stalls = 0;
+  uint64_t pending_stalls = 0;
 
   bool measured() const {
     return outcome == Outcome::kMeasured || outcome == Outcome::kCapped;
@@ -131,6 +146,11 @@ struct TrialSetup {
   // A trial stops once the process holds this much memory. Zero means no
   // limit.
   uint64_t memory_ceiling = 0;
+  // No trial runs once, after a trial closed, the process holds more than
+  // this above what it held before the first: memory a trial leaves behind
+  // is the live database's loss. Run and Repeat then return Incomplete.
+  // Zero means no limit.
+  uint64_t kept_limit = 0;
   // Trials that replay, the baseline included. Changes refused before the
   // replay cost nothing.
   uint64_t budget = 0;
@@ -154,6 +174,13 @@ Status NewSnapshotTrialRunner(const TrialSetup& setup,
 // Makes `dir`, which must not exist, a branch of the checkpoint `snapshot`.
 IOStatus BranchSnapshot(FileSystem* fs, const std::string& snapshot,
                         const std::string& dir);
+
+// The work `db` has left on what was written to it: RocksDB's estimate of the
+// bytes compactions still need to read, plus the unflushed memtables. With
+// level compaction, L0 and the level below it are added when L0 holds at
+// least `trigger` files and only a higher L0 compaction trigger keeps them out
+// of RocksDB's estimate, so raising the trigger does not hide debt.
+uint64_t DebtBytes(DB* db, int trigger);
 
 // The options a trial opens with: the live database's, with objects of its
 // own (see NewSnapshotTrialRunner).

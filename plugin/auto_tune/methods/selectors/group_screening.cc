@@ -14,6 +14,9 @@ namespace {
 
 // A group whose move changes the score by at least 5% is split.
 const double kMatters = std::log(1.05);
+// In signal order, every this many groups one is drawn at random from the
+// rest, so a group the signals rank low can still be screened.
+constexpr size_t kExploreEvery = 4;
 constexpr double kUnknown = std::numeric_limits<double>::quiet_NaN();
 
 struct Effects {
@@ -39,7 +42,7 @@ struct Effects {
 // current options; every group that changes the score splits into its
 // knobs, each moved up and down. Groups are screened in a random order, so
 // a budget too small for all of them is not spent on the same ones every
-// time.
+// time, or, with MethodContext::relevance, most relevant first.
 class GroupScreening : public KnobSelector {
  public:
   const char* Name() const override { return "group_screening"; }
@@ -60,7 +63,7 @@ class GroupScreening : public KnobSelector {
     std::vector<std::vector<Move>> moves(space.dimensions.size());
     for (size_t i = 0; i < space.dimensions.size(); ++i) {
       const KnobInfo& knob = *space.dimensions[i].knob;
-      const std::string group = knob.group.empty() ? knob.name : knob.group;
+      const std::string group = ScreeningGroup(knob);
       if (members[group].empty()) {
         order.push_back(group);
       }
@@ -70,6 +73,9 @@ class GroupScreening : public KnobSelector {
     Random64 random(context.seed);
     for (size_t i = order.size(); i > 1; --i) {
       std::swap(order[i - 1], order[random.Uniform(i)]);
+    }
+    if (context.relevance != nullptr) {
+      order = SignalOrder(*context.relevance, std::move(order), &random);
     }
 
     MethodTrials trials(context);
@@ -132,7 +138,7 @@ class GroupScreening : public KnobSelector {
 
     for (size_t i = 0; i < space.dimensions.size(); ++i) {
       const KnobInfo& knob = *space.dimensions[i].knob;
-      const std::string group = knob.group.empty() ? knob.name : knob.group;
+      const std::string group = ScreeningGroup(knob);
       const Effects& own = members[group].size() == 1 ? groups[group] : knobs[i];
       RankedKnob& out = (*ranked)[i];
       if (own.measured) {
@@ -153,6 +159,33 @@ class GroupScreening : public KnobSelector {
   }
 
  private:
+  // `shuffled` most relevant first (ties keep their random order), with
+  // every kExploreEvery-th group drawn at random from those left.
+  static std::vector<std::string> SignalOrder(
+      const std::map<std::string, double>& relevance,
+      std::vector<std::string> shuffled, Random64* random) {
+    const std::function<double(const std::string&)> of =
+        [&](const std::string& group) {
+      const std::map<std::string, double>::const_iterator found =
+          relevance.find(group);
+      return found == relevance.end() ? 0.0 : found->second;
+    };
+    std::stable_sort(shuffled.begin(), shuffled.end(),
+                     [&](const std::string& a, const std::string& b) {
+                       return of(a) > of(b);
+                     });
+    std::vector<std::string> order;
+    while (!shuffled.empty()) {
+      size_t next = 0;
+      if ((order.size() + 1) % kExploreEvery == 0) {
+        next = random->Uniform(shuffled.size());
+      }
+      order.push_back(shuffled[next]);
+      shuffled.erase(shuffled.begin() + static_cast<std::ptrdiff_t>(next));
+    }
+    return order;
+  }
+
   // The move a group move of `which` (+1 up, -1 down) takes for one knob: a
   // number's or boolean's move of that sign, a choice's first or second other
   // level.

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
 
 #include "plugin/auto_tune/change.h"
 #include "plugin/auto_tune/json.h"
@@ -24,6 +25,8 @@ namespace {
 constexpr uint64_t kTunerSeedOffset = 0x9e3779b97f4a7c15ull;
 // A trial stops once the process holds this share of the memory limit.
 constexpr uint64_t kCeilingTenths = 9;
+// With a memory limit, trials stop once one leaves this much behind.
+constexpr uint64_t kKeptLimit = uint64_t{64} << 20;
 
 class ChainTuning : public Tuning {
  public:
@@ -63,6 +66,7 @@ class ChainTuning : public Tuning {
       setup.policy = policy;
       setup.time_cap = options_.trial_time_cap;
       setup.memory_ceiling = ceiling;
+      setup.kept_limit = ceiling > 0 ? kKeptLimit : 0;
       setup.budget = static_cast<uint64_t>(options_.trial_budget) + Reserve();
       setup.cancel = &cancel;
       setup.before_trial = options_.before_trial;
@@ -168,7 +172,27 @@ class ChainTuning : public Tuning {
     json->Key("space");
     space.WriteJson(json);
 
-    const Objective objective{options_.min_improvement, options_.stall_slack};
+    Objective objective{options_.min_improvement, options_.stall_slack};
+    if (options_.count_debt && baseline->replay.nanos > 0) {
+      objective.debt_rate = static_cast<double>(baseline->compaction_read_bytes) *
+                            1e9 / static_cast<double>(baseline->replay.nanos);
+    }
+    json->Key("objective")
+        .BeginObject()
+        .Key("count_debt")
+        .Bool(options_.count_debt)
+        .Key("debt_rate")
+        .Double(objective.debt_rate)
+        .Key("baseline_score")
+        .Double(objective.Score(*baseline))
+        .EndObject();
+    const std::map<std::string, double> relevance =
+        GroupRelevance(space, *baseline, objective);
+    json->Key("relevance").BeginObject();
+    for (const std::pair<const std::string, double>& group : relevance) {
+      json->Key(group.first).Double(group.second);
+    }
+    json->EndObject();
     const uint64_t reserve = Reserve();
     const auto budget = [&]() {
       return trials->remaining() > reserve ? trials->remaining() - reserve : 0;
@@ -186,6 +210,9 @@ class ChainTuning : public Tuning {
     context.profile = window.profile;
     context.tree = window.tree;
     context.ranker = options_.knob_ranker.get();
+    if (options_.group_order == "signals") {
+      context.relevance = &relevance;
+    }
     std::vector<RankedKnob> ranked;
     s = selector_->Select(context, &ranked);
     json->Key("selector_status").String(s.ToString());
@@ -238,11 +265,11 @@ class ChainTuning : public Tuning {
     if (winner != nullptr && options_.confirm_trials > 1) {
       s = Confirm(trials, *winner, objective, &confirmed, json);
       if (!s.ok() && !s.IsIncomplete()) {
-        WriteTrials(*trials, json);
+        WriteTrials(*trials, objective, json);
         return s;
       }
     }
-    WriteTrials(*trials, json);
+    WriteTrials(*trials, objective, json);
     if (winner == nullptr || !confirmed) {
       json->Key("winner");
       if (winner == nullptr) {
@@ -324,7 +351,8 @@ class ChainTuning : public Tuning {
     return s;
   }
 
-  static void WriteTrials(const TrialRunner& trials, JsonWriter* json) {
+  static void WriteTrials(const TrialRunner& trials, const Objective& objective,
+                          JsonWriter* json) {
     json->Key("trials").BeginArray();
     for (const TrialResult* trial : trials.results()) {
       json->BeginObject()
@@ -338,6 +366,11 @@ class ChainTuning : public Tuning {
           .Uint(trial->change.size())
           .Key("throughput")
           .Double(trial->throughput())
+          .Key("score")
+          .Double(objective.Score(*trial))
+          .Key("debt_added_bytes")
+          .Double(static_cast<double>(trial->debt_end_bytes) -
+                  static_cast<double>(trial->debt_start_bytes))
           .Key("stall_share")
           .Double(trial->stall_share())
           .EndObject();
@@ -388,6 +421,10 @@ Status NewChainTuning(const AutoTuneOptions& options,
   if (options.confirm_trials < 1) {
     return Status::InvalidArgument(
         "AutoTuneOptions::confirm_trials must be at least 1");
+  }
+  if (options.group_order != "random" && options.group_order != "signals") {
+    return Status::InvalidArgument(
+        "AutoTuneOptions::group_order must be random or signals");
   }
   if ((options.selector == "callback" || options.screen == "callback") &&
       options.knob_ranker == nullptr) {

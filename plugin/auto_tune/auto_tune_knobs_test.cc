@@ -795,6 +795,10 @@ TEST_F(KnobValidateTest, EveryRuleFiresOnItsTrigger) {
     Settings change;
   };
   const std::map<std::string, Trigger> triggers = {
+      {"arena-block-exceeds-write-buffer",
+       {{},
+        {{acf + "arena_block_size", std::to_string(128 << 20)},
+         {cf + "write_buffer_size", std::to_string(64 << 20)}}}},
       {"unordered-write-excludes-successive-merges",
        {{{db + "unordered_write", "true"}},
         {{acf + "max_successive_merges", "2"}}}},
@@ -983,14 +987,29 @@ TEST_F(KnobValidateTest, MemoryBudgetCountsMemtablesAndCaches) {
   const std::string size = "ColumnFamilyOptions.write_buffer_size";
   const std::string number =
       "AdvancedColumnFamilyOptions.max_write_buffer_number";
+  const std::string arena = "AdvancedColumnFamilyOptions.arena_block_size";
+  const uint64_t current_size = std::stoull(current_.at(size));
+  const uint64_t current_arena = std::stoull(current_.at(arena));
+  const uint64_t block = current_arena > 0 ? current_arena : current_size / 8;
   const uint64_t memtables =
-      std::stoull(current_.at(size)) * std::stoull(current_.at(number));
+      static_cast<uint64_t>(std::max(
+          static_cast<double>(current_size) + 0.6 * static_cast<double>(block),
+          static_cast<double>(block))) *
+      std::stoull(current_.at(number));
   const uint64_t base = MemoryBudget(current_);
   ASSERT_GT(base, memtables);
   Settings one = current_;
   one[size] = std::to_string(256 * kMB);
   one[number] = "1";
-  EXPECT_EQ(MemoryBudget(one), base - memtables + 256 * kMB);
+  one[arena] = "0";
+  EXPECT_NEAR(static_cast<double>(MemoryBudget(one)),
+              static_cast<double>(base - memtables) + 256.0 * kMB +
+                  0.6 * 32 * kMB,
+              2.0);
+  Settings large_blocks = one;
+  large_blocks[arena] = std::to_string(1024 * kMB);
+  EXPECT_NEAR(static_cast<double>(MemoryBudget(large_blocks)),
+              static_cast<double>(base - memtables) + 1024.0 * kMB, 2.0);
   EXPECT_EQ(MemoryBudget(Settings{}), 0u);
 
   const std::string opts = "ColumnFamilyOptions.compression_opts.";

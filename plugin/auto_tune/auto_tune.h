@@ -95,6 +95,12 @@ struct AutoTuneOptions {
   // means none.
   std::string screen;
 
+  // The order group_screening screens knob groups in: "random", or
+  // "signals", most of the baseline trial's time the group can act on first
+  // (point reads, scans, unstalled writes, or the stalls and debt compaction
+  // leaves), with every fourth group drawn at random.
+  std::string group_order = "random";
+
   // Ranks the knobs for selector "callback".
   std::shared_ptr<AutoTuneKnobRanker> knob_ranker;
 
@@ -117,11 +123,17 @@ struct AutoTuneOptions {
   // A trial stops once it has run this multiple of the baseline's time.
   double trial_time_cap = 1.25;
 
-  // The best trial is applied only when its throughput beats the current
+  // The best trial is applied only when its score beats the current
   // options' by this share and its share of time in write stalls is at most
   // the current options' plus stall_slack.
   double min_improvement = 0.05;
   double stall_slack = 0.01;
+
+  // A trial's score counts the compaction debt it leaves: its operations over
+  // its replay time plus the time repaying the debt it added would take, at
+  // the rate the baseline trial's compactions read. False scores raw
+  // throughput.
+  bool count_debt = true;
 
   // The best trial and the current options are each measured this many times
   // in all, alternating, and the best is applied only if the geometric mean
@@ -146,7 +158,9 @@ struct AutoTuneOptions {
   // Zero means the machine's physical memory. A trial runs beside the live
   // database, which holds still while it is tuned, so its candidates get
   // what the process does not hold yet of 0.9 of the limit, and a trial
-  // stops (outcome "memory") once the process holds that much.
+  // stops (outcome "memory") once the process holds that much. With a limit,
+  // a tuning runs no more trials once one leaves the process holding 64 MiB
+  // more than before the first, since the live database would lose it.
   uint64_t memory_limit = 0;
 
   // Bounds and rules stated only in RocksDB's documentation warn instead of

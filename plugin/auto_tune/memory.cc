@@ -7,6 +7,7 @@
 #endif
 #if defined(OS_MACOSX)
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #endif
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -33,6 +34,20 @@ uint64_t ResidentBytes() {
     return 0;
   }
   return info.resident_size;
+#else
+  return 0;
+#endif
+}
+
+uint64_t HeapBytes() {
+#if defined(__GLIBC__) && \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+  const struct mallinfo2 info = mallinfo2();
+  return info.uordblks + info.hblkhd;
+#elif defined(OS_MACOSX)
+  malloc_statistics_t stats;
+  malloc_zone_statistics(nullptr, &stats);
+  return stats.size_in_use;
 #else
   return 0;
 #endif
