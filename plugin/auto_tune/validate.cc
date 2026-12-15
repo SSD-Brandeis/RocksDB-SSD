@@ -1,6 +1,7 @@
 #include "plugin/auto_tune/validate.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -10,6 +11,7 @@
 #include "plugin/auto_tune/json.h"
 #include "port/port.h"
 #include "rocksdb/convenience.h"
+#include "util/string_util.h"
 
 #ifndef OS_WIN
 #include <unistd.h>
@@ -20,8 +22,8 @@ namespace auto_tune {
 
 namespace {
 
-// Memtables and caches may use up to this share of the machine's memory
-// (src/llsm/validation/rules/hardware.py).
+// Memtables, caches and dictionary buffers may use up to this share of the
+// machine's memory (src/llsm/validation/rules/hardware.py).
 constexpr double kMemoryBudget = 0.8;
 
 std::string Db(const char* name) { return std::string("DBOptions.") + name; }
@@ -196,10 +198,60 @@ double RowCacheBytes(RuleEnv& env) {
   return 0;
 }
 
+bool Compresses(const std::string& codec) {
+  return codec != "kNoCompression" && codec != "kDisableCompressionOption";
+}
+
+double DictionaryBuffer(RuleEnv& env, const std::string& opts, bool compresses,
+                        double output) {
+  if (!compresses || env.Number(opts + ".max_dict_bytes") <= 0) {
+    return 0;
+  }
+  const double limit = env.Number(opts + ".max_dict_buffer_bytes");
+  return limit > 0 ? std::min(limit, output) : output;
+}
+
+// Data blocks table builders hold to sample a dictionary from
+// (BlockBasedTableBuilder's buffered state): a flush's whole output, a
+// compaction's output files up to twice target_file_size_base, each up to
+// max_dict_buffer_bytes; one builder per flush and compaction thread
+// (DBImpl::GetBGJobLimits).
+double DictionaryBufferBytes(RuleEnv& env) {
+  bool upper = false;
+  const std::string& per_level = env.Text(Acf("compression_per_level"));
+  if (per_level.empty()) {
+    upper = Compresses(env.Text(Cf("compression")));
+  } else {
+    for (const std::string& codec : StringSplit(per_level, ':')) {
+      upper = upper || (!codec.empty() && Compresses(codec));
+    }
+  }
+  const std::string& bottom_codec = env.Text(Cf("bottommost_compression"));
+  const bool bottom = bottom_codec == "kDisableCompressionOption"
+                          ? upper
+                          : Compresses(bottom_codec);
+  const std::string opts = Cf("compression_opts");
+  const std::string bottom_opts =
+      env.Flag(Cf("bottommost_compression_opts.enabled"))
+          ? Cf("bottommost_compression_opts")
+          : opts;
+  const double jobs = env.Number(Db("max_background_jobs"));
+  const double flushes = std::max(1.0, std::floor(jobs / 4));
+  const double compactions = std::max(1.0, jobs - flushes);
+  const double output = 2 * env.Number(Acf("target_file_size_base"));
+  const double flush = DictionaryBuffer(env, opts, upper,
+                                        env.Number(Cf("write_buffer_size")));
+  const double compaction =
+      std::max(DictionaryBuffer(env, opts, upper, output),
+               DictionaryBuffer(env, bottom_opts, bottom, output));
+  return flushes * flush + compactions * compaction;
+}
+
 double MemoryUse(RuleEnv& env) {
   return env.Number(Cf("write_buffer_size")) *
              env.Number(Acf("max_write_buffer_number")) +
-         BlockCacheBytes(env) + RowCacheBytes(env);
+         BlockCacheBytes(env) + RowCacheBytes(env) +
+         DictionaryBufferBytes(env);
 }
 
 // The rules of src/llsm/validation/rules/ that read a live knob, and the
@@ -547,9 +599,16 @@ std::vector<Rule>* BuildRules() {
        Provenance::kHardware,
        "",
        "write_buffer_size * max_write_buffer_number + block cache + row cache "
-       "<= 0.8 of the machine's memory",
+       "+ dictionary buffers <= 0.8 of the machine's memory",
        {Cf("write_buffer_size"), Acf("max_write_buffer_number"),
-        Bbt("block_cache"), Db("row_cache")},
+        Bbt("block_cache"), Db("row_cache"), Cf("compression"),
+        Acf("compression_per_level"), Cf("bottommost_compression"),
+        Cf("bottommost_compression_opts.enabled"),
+        Cf("compression_opts.max_dict_bytes"),
+        Cf("compression_opts.max_dict_buffer_bytes"),
+        Cf("bottommost_compression_opts.max_dict_bytes"),
+        Cf("bottommost_compression_opts.max_dict_buffer_bytes"),
+        Db("max_background_jobs"), Acf("target_file_size_base")},
        {Bbt("block_cache"), Db("row_cache")},
        Always,
        [](RuleEnv& e) {

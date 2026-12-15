@@ -8,6 +8,7 @@ namespace {
 class AllSelector : public KnobSelector {
  public:
   const char* Name() const override { return "all"; }
+  bool Ranks() const override { return false; }
 
   Status Select(const MethodContext& context,
                 std::vector<RankedKnob>* ranked) override {

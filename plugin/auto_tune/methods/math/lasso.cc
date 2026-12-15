@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 
+#include "plugin/auto_tune/methods/math/design.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -148,11 +149,8 @@ LassoFit FitLasso(const Matrix& raw, const std::vector<double>& y,
   }
 
   const size_t k_folds = std::max<size_t>(2, std::min(folds, n));
-  std::vector<size_t> order = all;
   Random64 random(seed);
-  for (size_t i = n; i > 1; --i) {
-    std::swap(order[i - 1], order[random.Uniform(i)]);
-  }
+  const std::vector<size_t> order = Permutation(n, &random);
   std::vector<double> error(kPath, 0.0);
   for (size_t f = 0; f < k_folds; ++f) {
     std::vector<size_t> train;

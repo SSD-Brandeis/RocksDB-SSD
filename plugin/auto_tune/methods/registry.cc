@@ -17,6 +17,14 @@ Status NewKnobSelector(const std::string& name,
     *selector = NewPlackettBurman(true);
   } else if (name == "lasso") {
     *selector = NewLassoSelector();
+  } else if (name == "morris") {
+    *selector = NewMorrisSelector();
+  } else if (name == "sequential_bifurcation") {
+    *selector = NewSequentialBifurcation();
+  } else if (name == "random_forest") {
+    *selector = NewRandomForestSelector();
+  } else if (name == "fanova") {
+    *selector = NewFanovaSelector();
   } else if (name == "callback") {
     *selector = NewCallbackSelector();
   } else {

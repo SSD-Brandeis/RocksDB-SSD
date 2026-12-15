@@ -1,10 +1,9 @@
 #include <algorithm>
 #include <cmath>
-#include <map>
 
-#include "plugin/auto_tune/methods/math/design.h"
 #include "plugin/auto_tune/methods/math/lasso.h"
 #include "plugin/auto_tune/methods/methods.h"
+#include "plugin/auto_tune/methods/sample.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -12,7 +11,6 @@ namespace auto_tune {
 
 namespace {
 
-constexpr int kDrawRounds = 100;
 constexpr size_t kFolds = 5;
 
 // One column of the regression: a number's place in its range, one of its
@@ -95,74 +93,25 @@ class LassoSelector : public KnobSelector {
   Status Select(const MethodContext& context,
                 std::vector<RankedKnob>* ranked) override {
     const Space& space = *context.space;
-    const Settings& current = context.trials->current();
     *ranked = Unranked(space);
-    const size_t d = space.dimensions.size();
-    const uint64_t n = std::min(context.budget, context.trials->remaining());
-    if (d == 0) {
+    if (space.dimensions.empty()) {
       return Status::OK();
     }
-    if (n < 2) {
+    if (std::min(context.budget, context.trials->remaining()) < 2) {
       return Status::Incomplete("the lasso needs at least 2 trials");
     }
-    std::map<std::string, size_t> index;
-    for (size_t i = 0; i < d; ++i) {
-      index[space.dimensions[i].knob->name] = i;
-    }
     Random64 random(context.seed);
-    const std::vector<std::vector<double>> points =
-        LatinHypercube(static_cast<size_t>(n), d, &random);
-    const std::vector<Feature> features = Features(space);
-    std::vector<std::vector<double>> x;
-    std::vector<double> y;
-    if (context.baseline != nullptr) {
-      const double base = Response(*context.objective, *context.baseline);
-      if (!std::isnan(base)) {
-        x.push_back(Row(space, features, current));
-        y.push_back(base);
-      }
-    }
-    MethodTrials trials(context);
-    Status s;
-    for (size_t p = 0; p < points.size() && !trials.spent(); ++p) {
-      std::vector<double> u = points[p];
-      Settings change;
-      bool runnable = false;
-      for (int round = 0; round < kDrawRounds && !runnable; ++round) {
-        change = ChangeAt(space, current, u);
-        const std::vector<Issue> issues =
-            Validate(current, change, context.machine, context.policy);
-        runnable = Runnable(issues);
-        for (const Issue& issue : issues) {
-          if (issue.severity != Severity::kError) {
-            continue;
-          }
-          for (const std::string& knob : issue.knobs) {
-            const std::map<std::string, size_t>::const_iterator found =
-                index.find(knob);
-            if (found != index.end()) {
-              u[found->second] = Unit(&random);
-            }
-          }
-        }
-      }
-      if (!runnable || change.empty()) {
-        continue;
-      }
-      const TrialResult* result = nullptr;
-      s = trials.Run(change, &result);
-      if (!s.ok()) {
-        break;
-      }
-      const double score = Response(*context.objective, *result);
-      if (!std::isnan(score)) {
-        x.push_back(Row(space, features, Merge(current, change)));
-        y.push_back(score);
-      }
-    }
-    if (x.size() < 2) {
+    Sample sample;
+    const Status s = RunLatinHypercube(context, &random, &sample);
+    if (sample.y.size() < 2) {
       return s.ok() ? Status::Incomplete("fewer than 2 measured samples") : s;
     }
+    const std::vector<Feature> features = Features(space);
+    std::vector<std::vector<double>> x;
+    for (const Settings& settings : sample.settings) {
+      x.push_back(Row(space, features, settings));
+    }
+    const std::vector<double>& y = sample.y;
     const LassoFit fit = FitLasso(x, y, kFolds, context.seed);
     for (size_t f = 0; f < features.size(); ++f) {
       const double beta = fit.coefficients[f];

@@ -63,14 +63,8 @@ std::vector<std::vector<double>> LatinHypercube(size_t runs, size_t dimensions,
                                                 Random64* random) {
   std::vector<std::vector<double>> points(runs,
                                           std::vector<double>(dimensions));
-  std::vector<size_t> order(runs);
   for (size_t d = 0; d < dimensions; ++d) {
-    for (size_t i = 0; i < runs; ++i) {
-      order[i] = i;
-    }
-    for (size_t i = runs; i > 1; --i) {
-      std::swap(order[i - 1], order[random->Uniform(i)]);
-    }
+    const std::vector<size_t> order = Permutation(runs, random);
     for (size_t i = 0; i < runs; ++i) {
       points[i][d] = (static_cast<double>(order[i]) + Unit(random)) /
                      static_cast<double>(runs);
@@ -99,6 +93,17 @@ double Normal(Random64* random) {
   }
   return std::sqrt(-2.0 * std::log(u)) *
          std::cos(2.0 * 3.14159265358979323846 * Unit(random));
+}
+
+std::vector<size_t> Permutation(size_t n, Random64* random) {
+  std::vector<size_t> order(n);
+  for (size_t i = 0; i < n; ++i) {
+    order[i] = i;
+  }
+  for (size_t i = n; i > 1; --i) {
+    std::swap(order[i - 1], order[random->Uniform(i)]);
+  }
+  return order;
 }
 
 }  // namespace auto_tune

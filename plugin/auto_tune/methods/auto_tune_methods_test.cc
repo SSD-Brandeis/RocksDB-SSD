@@ -10,6 +10,7 @@
 #include "plugin/auto_tune/auto_tune_test_util.h"
 #include "plugin/auto_tune/chain.h"
 #include "plugin/auto_tune/methods/math/design.h"
+#include "plugin/auto_tune/methods/math/forest.h"
 #include "plugin/auto_tune/methods/math/gp.h"
 #include "plugin/auto_tune/methods/math/lasso.h"
 #include "plugin/auto_tune/methods/methods.h"
@@ -268,6 +269,37 @@ TEST(LassoTest, KeepsTheFeaturesThatMatter) {
   }
 }
 
+TEST(ForestTest, FitsAStepAndRanksItsColumn) {
+  const uint64_t seed = TimeSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random64 random(seed);
+  std::vector<std::vector<double>> x;
+  std::vector<double> y;
+  for (int i = 0; i < 60; ++i) {
+    std::vector<double> row = {Unit(&random), Unit(&random), Unit(&random)};
+    y.push_back((row[0] > 0.5 ? 1.0 : 0.0) + 0.01 * Normal(&random));
+    x.push_back(std::move(row));
+  }
+  RandomForest forest;
+  forest.Fit(x, y, ForestOptions(), seed);
+  EXPECT_NEAR(forest.Predict({0.2, 0.5, 0.5}), 0.0, 0.25);
+  EXPECT_NEAR(forest.Predict({0.8, 0.5, 0.5}), 1.0, 0.25);
+  const std::vector<double> importance =
+      PermutationImportance(x, y, ForestOptions(), 5, 3, seed);
+  ASSERT_EQ(importance.size(), 3u);
+  EXPECT_GT(importance[0], 0.5);
+  EXPECT_LT(std::abs(importance[1]), 0.15);
+  EXPECT_LT(std::abs(importance[2]), 0.15);
+  const std::vector<std::vector<double>> background = {
+      {0.5, 0.1, 0.9}, {0.5, 0.6, 0.3}, {0.5, 0.9, 0.5}};
+  const std::vector<double> curve =
+      PartialDependence(forest, background, 0, {0.1, 0.9});
+  EXPECT_NEAR(curve[0], 0.0, 0.25);
+  EXPECT_NEAR(curve[1], 1.0, 0.25);
+  EXPECT_EQ(PermutationImportance(x, {}, ForestOptions(), 5, 3, seed),
+            std::vector<double>(3, 0.0));
+}
+
 TEST(SpaceMovesTest, NumbersMoveFourfoldWithinTheirRange) {
   const Settings current = Defaults();
   const Space space =
@@ -379,7 +411,8 @@ TEST(ObjectiveTest, RepeatedTrialsAreJudgedOnTheirGeometricMeans) {
 TEST(MethodsTest, BuiltInMethodsByName) {
   for (const char* name :
        {"all", "random", "group_screening", "plackett_burman",
-        "plackett_burman_foldover", "lasso", "callback"}) {
+        "plackett_burman_foldover", "lasso", "morris",
+        "sequential_bifurcation", "random_forest", "fanova", "callback"}) {
     std::unique_ptr<KnobSelector> selector;
     ASSERT_OK(NewKnobSelector(name, &selector));
     EXPECT_STREQ(selector->Name(), name);
@@ -457,9 +490,14 @@ TEST(SelectorTest, ScreeningSelectorsFindThePlantedKnobs) {
   ASSERT_EQ(space.dimensions.size(), ScreenedKnobs().size());
   const uint64_t seed = TimeSeed();
   SCOPED_TRACE("seed=" + std::to_string(seed));
-  for (const char* name :
-       {"group_screening", "plackett_burman", "plackett_burman_foldover",
-        "lasso"}) {
+  // Sequential bifurcation runs only the points its splits need.
+  const std::vector<std::pair<std::string, size_t>> selectors = {
+      {"group_screening", 10},        {"plackett_burman", 10},
+      {"plackett_burman_foldover", 10}, {"lasso", 10},
+      {"morris", 10},                 {"sequential_bifurcation", 4},
+      {"random_forest", 10},          {"fanova", 10}};
+  for (const std::pair<std::string, size_t>& entry : selectors) {
+    const std::string& name = entry.first;
     SCOPED_TRACE(name);
     SurfaceRunner trials(Defaults(), 41, Planted, 0.01, seed);
     Harness harness(space, &trials, 40, seed);
@@ -479,9 +517,31 @@ TEST(SelectorTest, ScreeningSelectorsFindThePlantedKnobs) {
     for (const TrialResult* trial : trials.results()) {
       measured += trial->measured() ? 1 : 0;
     }
-    EXPECT_GT(measured, 10u);
+    EXPECT_GT(measured, entry.second);
     EXPECT_LE(trials.remaining(), 41u);
   }
+}
+
+TEST(SelectorTest, AScreenNarrowsWhatTheRankerSees) {
+  const Space space = BuildSpace(Knobs(ScreenedKnobs()), Defaults(),
+                                 UnknownMachine(), ValidationPolicy{false});
+  SurfaceRunner trials(Defaults(), 41, Planted, 0.0, 1);
+  Harness harness(space, &trials, 40, 3);
+  std::unique_ptr<KnobSelector> screen;
+  std::unique_ptr<KnobSelector> ranker;
+  ASSERT_OK(NewKnobSelector("group_screening", &screen));
+  ASSERT_OK(NewKnobSelector("plackett_burman", &ranker));
+  std::unique_ptr<KnobSelector> selector =
+      NewScreenedSelector(std::move(screen), std::move(ranker));
+  EXPECT_STREQ(selector->Name(), "group_screening+plackett_burman");
+  EXPECT_TRUE(selector->Ranks());
+  std::vector<RankedKnob> ranked;
+  ASSERT_OK(selector->Select(harness.context, &ranked));
+  ASSERT_GE(ranked.size(), 2u);
+  EXPECT_LT(ranked.size(), space.dimensions.size());
+  EXPECT_EQ((std::set<std::string>{ranked[0].knob, ranked[1].knob}),
+            (std::set<std::string>{kBloomBits, kBlockSize}));
+  EXPECT_LE(trials.replays(), 40u);
 }
 
 TEST(SelectorTest, PlackettBurmanSharesColumnsOnASmallBudget) {
@@ -542,6 +602,95 @@ TEST(SelectorTest, GroupScreeningSplitsTheGroupsThatMatter) {
   // and subcompactions up. Subcompactions is at its minimum, so the group's
   // down move was already background jobs down.
   EXPECT_EQ(trials.replays(), 4u + 2u);
+}
+
+TEST(SelectorTest, MorrisGroupsKnobsOnASmallBudget) {
+  const Settings current = Defaults();
+  const Space all = BuildSpace(LiveKnobs(), current, UnknownMachine(),
+                               ValidationPolicy{false});
+  std::vector<std::string> names = {kBloomBits, kBlockSize};
+  for (const Dimension& dimension : all.dimensions) {
+    if (names.size() < 30 && dimension.knob->name != kBloomBits &&
+        dimension.knob->name != kBlockSize) {
+      names.push_back(dimension.knob->name);
+    }
+  }
+  const Space space = all.Subspace(names);
+  ASSERT_EQ(space.dimensions.size(), 30u);
+  SurfaceRunner trials(current, 13, Planted, 0.0, 1);
+  Harness harness(space, &trials, 12, 3);
+  std::unique_ptr<KnobSelector> selector;
+  ASSERT_OK(NewKnobSelector("morris", &selector));
+  std::vector<RankedKnob> ranked;
+  ASSERT_OK(selector->Select(harness.context, &ranked));
+  // Two trajectories of 12 / 2 - 1 = 5 factors: at most 12 trials.
+  EXPECT_LE(trials.replays(), 12u);
+  EXPECT_GE(trials.replays(), 6u);
+  std::set<double> shared;
+  for (const RankedKnob& knob : ranked) {
+    shared.insert(knob.importance);
+  }
+  EXPECT_LE(shared.size(), 5u + 1u) << "knobs of a factor share its mu*";
+
+  SurfaceRunner small(current, 6, Planted, 0.0, 1);
+  Harness tight(space, &small, 5, 3);
+  EXPECT_TRUE(selector->Select(tight.context, &ranked).IsIncomplete());
+  EXPECT_EQ(small.replays(), 0u);
+}
+
+TEST(SelectorTest, SequentialBifurcationSplitsOnlyTheGroupsThatMatter) {
+  const Space space = BuildSpace(
+      Knobs({kWriteBufferSize, kWriteBufferNumber, kBackgroundJobs,
+             kSubcompactions}),
+      Defaults(), UnknownMachine(), ValidationPolicy{false});
+  ASSERT_EQ(space.dimensions.size(), 4u);
+  const std::function<double(const Settings&)> surface =
+      [](const Settings& s) {
+        return 1e5 *
+               std::exp(-0.3 * std::log2(Number(s, kBackgroundJobs) / 2.0));
+      };
+  SurfaceRunner trials(Defaults(), 21, surface, 0.0, 1);
+  Harness harness(space, &trials, 20, 5);
+  std::unique_ptr<KnobSelector> selector;
+  ASSERT_OK(NewKnobSelector("sequential_bifurcation", &selector));
+  std::vector<RankedKnob> ranked;
+  ASSERT_OK(selector->Select(harness.context, &ranked));
+  EXPECT_EQ(ranked[0].knob, kBackgroundJobs);
+  EXPECT_EQ(ranked[0].direction, -1);
+  EXPECT_NEAR(ranked[0].importance, 0.6, 1e-9);
+  EXPECT_NEAR(Find(ranked, kSubcompactions)->importance, 0.0, 1e-9);
+  // All four moved, then the halves' midpoint, then the jobs' half split.
+  EXPECT_EQ(trials.replays(), 3u);
+}
+
+TEST(SelectorTest, ForestSelectorsFindAStepAndItsDirection) {
+  const Space space = BuildSpace(Knobs(ScreenedKnobs()), Defaults(),
+                                 UnknownMachine(), ValidationPolicy{false});
+  const uint64_t seed = TimeSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  const std::function<double(const Settings&)> step = [](const Settings& s) {
+    return Number(s, kBlockSize) > 16384 ? 5e4 : 1e5;
+  };
+  for (const char* name : {"random_forest", "fanova"}) {
+    SCOPED_TRACE(name);
+    SurfaceRunner trials(Defaults(), 31, step, 0.01, seed);
+    Harness harness(space, &trials, 30, seed);
+    std::unique_ptr<KnobSelector> selector;
+    ASSERT_OK(NewKnobSelector(name, &selector));
+    std::vector<RankedKnob> ranked;
+    ASSERT_OK(selector->Select(harness.context, &ranked));
+    EXPECT_EQ(ranked[0].knob, kBlockSize);
+    EXPECT_EQ(ranked[0].direction, -1);
+    EXPECT_GT(ranked[0].importance, 5.0 * std::abs(ranked[1].importance));
+  }
+
+  SurfaceRunner few(Defaults(), 3, step, 0.0, 1);
+  Harness tight(space, &few, 2, 1);
+  std::unique_ptr<KnobSelector> forest;
+  ASSERT_OK(NewKnobSelector("random_forest", &forest));
+  std::vector<RankedKnob> ranked;
+  EXPECT_TRUE(forest->Select(tight.context, &ranked).IsIncomplete());
+  EXPECT_EQ(ranked.size(), space.dimensions.size());
 }
 
 TEST(SelectorTest, CallbackTakesTheApplicationsRanking) {

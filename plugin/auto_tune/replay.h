@@ -16,6 +16,9 @@ struct ReplayOptions {
   std::chrono::nanoseconds limit{0};
   // Stop as soon as this becomes true. May be nullptr.
   const std::atomic<bool>* cancel = nullptr;
+  // Stop as soon as this becomes true, as at the time limit; a request that
+  // fails once it is true ends the replay without an error. May be nullptr.
+  const std::atomic<bool>* stop = nullptr;
   // Time every request and add it to its kind (point reads, iterator calls,
   // writes). Costs two clock reads per request.
   bool time_kinds = false;

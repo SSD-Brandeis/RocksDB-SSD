@@ -64,7 +64,7 @@ class GpBoTuner : public Tuner {
       const Observations seen = Observe(context);
       Settings change;
       if (started < start.size()) {
-        change = Repaired(context, start[started++], &random);
+        change = RepairedChange(context, start[started++], &random);
       } else if (seen.x.size() < 2) {
         Status s = DrawChange(space, current, context.machine, context.policy,
                               kDrawRounds, &random, &change);
@@ -153,39 +153,6 @@ class GpBoTuner : public Tuner {
       seen.y.push_back(sum / static_cast<double>(points[key].second.size()));
     }
     return seen;
-  }
-
-  // The change at `u`, its knobs named in validation errors drawn again until
-  // it is accepted; empty if none is.
-  static Settings Repaired(const MethodContext& context,
-                           std::vector<double> u, Random64* random) {
-    const Space& space = *context.space;
-    const Settings& current = context.trials->current();
-    std::map<std::string, size_t> index;
-    for (size_t i = 0; i < space.dimensions.size(); ++i) {
-      index[space.dimensions[i].knob->name] = i;
-    }
-    for (int round = 0; round < kDrawRounds; ++round) {
-      const Settings change = ChangeAt(space, current, u);
-      const std::vector<Issue> issues =
-          Validate(current, change, context.machine, context.policy);
-      if (Runnable(issues)) {
-        return change;
-      }
-      for (const Issue& issue : issues) {
-        if (issue.severity != Severity::kError) {
-          continue;
-        }
-        for (const std::string& knob : issue.knobs) {
-          const std::map<std::string, size_t>::const_iterator found =
-              index.find(knob);
-          if (found != index.end()) {
-            u[found->second] = Unit(random);
-          }
-        }
-      }
-    }
-    return Settings();
   }
 
   static Settings Suggest(const MethodContext& context,

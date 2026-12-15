@@ -1,12 +1,17 @@
 #include "plugin/auto_tune/trial.h"
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #include "cache/lru_cache.h"
 #include "cache/sharded_cache.h"
 #include "file/file_util.h"
 #include "plugin/auto_tune/auto_tune_db_impl.h"
 #include "plugin/auto_tune/json.h"
+#include "plugin/auto_tune/memory.h"
 #include "plugin/auto_tune/recording.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/convenience.h"
@@ -26,6 +31,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr uint64_t kCopyBufferBytes = 1 << 20;
+constexpr std::chrono::milliseconds kWatchEvery{50};
+// Past the time cap, the replay stops by itself at its next request; the
+// watchdog steps in only for a request stuck longer (a stalled write).
+constexpr std::chrono::seconds kStuckGrace{1};
 
 uint64_t NanosSince(Clock::time_point start) {
   return static_cast<uint64_t>(
@@ -75,6 +84,83 @@ Status CopyCache(const std::shared_ptr<Cache>& cache,
   }
   return Status::NotSupported("trials cannot copy a cache of this kind", name);
 }
+
+// Ends a trial database's work without the flush closing does: a trial's
+// data is thrown away. Writes stalled in it fail, and its flushes and
+// compactions stop.
+void ShutDown(DB* db) {
+  db->SetDBOptions({{"avoid_flush_during_shutdown", "true"}})
+      .PermitUncheckedError();
+  CancelAllBackgroundWork(db, false);
+}
+
+// Watches a replay, sampling the process's memory when it starts and then
+// from a thread of its own. Once the process holds `ceiling` bytes, past
+// `deadline` or on cancel, it stops the replay and shuts the database down,
+// which also wakes a write stalled in it.
+class Watchdog {
+ public:
+  Watchdog(DB* db, Clock::time_point deadline, uint64_t ceiling,
+           const std::atomic<bool>* cancel)
+      : db_(db), deadline_(deadline), ceiling_(ceiling), cancel_(cancel) {
+    if (!Stops()) {
+      thread_ = std::thread([this] { Watch(); });
+    }
+  }
+
+  ~Watchdog() { Finish(); }
+
+  void Finish() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_ = true;
+    }
+    wake_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  const std::atomic<bool>* stop() const { return &stop_; }
+  // After Finish.
+  bool out_of_memory() const { return out_of_memory_; }
+  uint64_t peak() const { return peak_; }
+
+ private:
+  bool Stops() {
+    const uint64_t resident = ResidentBytes();
+    peak_ = std::max(peak_, resident);
+    out_of_memory_ = ceiling_ > 0 && resident >= ceiling_;
+    const bool cancelled = cancel_ != nullptr && cancel_->load();
+    if (out_of_memory_ || cancelled || Clock::now() >= deadline_) {
+      stop_.store(true);
+    }
+    return stop_.load();
+  }
+
+  void Watch() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!wake_.wait_for(lock, kWatchEvery, [this] { return done_; })) {
+      if (Stops()) {
+        lock.unlock();
+        ShutDown(db_);
+        return;
+      }
+    }
+  }
+
+  DB* const db_;
+  const Clock::time_point deadline_;
+  const uint64_t ceiling_;
+  const std::atomic<bool>* const cancel_;
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  bool done_ = false;
+  std::atomic<bool> stop_{false};
+  bool out_of_memory_ = false;
+  uint64_t peak_ = 0;
+  std::thread thread_;
+};
 
 RateLimiter::Mode ModeOf(RateLimiter* limiter) {
   const bool reads = limiter->IsRateLimited(RateLimiter::OpType::kRead);
@@ -236,20 +322,32 @@ class SnapshotTrialRunner : public TrialRunner {
     }
     Statistics* statistics = options.statistics.get();
     statistics->Reset().PermitUncheckedError();
+    const Clock::time_point stuck =
+        cap_nanos_ > 0
+            ? Clock::now() + std::chrono::nanoseconds(cap_nanos_) + kStuckGrace
+            : Clock::time_point::max();
+    trial->resident_bytes = ResidentBytes();
+    Watchdog watchdog(db.get(), stuck, setup_.memory_ceiling, setup_.cancel);
     ReplayOptions replay;
     replay.limit = std::chrono::nanoseconds(cap_nanos_);
     replay.cancel = setup_.cancel;
+    replay.stop = watchdog.stop();
     replay.time_kinds = true;
     s = Replay(db.get(), reader.get(), replay, &trial->replay);
+    const bool failed = !s.ok();
+    watchdog.Finish();
+    trial->peak_resident_bytes = watchdog.peak();
     trial->stall_micros = statistics->getTickerCount(STALL_MICROS);
     trial->compaction_read_bytes =
         statistics->getTickerCount(COMPACT_READ_BYTES);
     trial->compaction_write_bytes =
         statistics->getTickerCount(COMPACT_WRITE_BYTES);
     trial->flush_write_bytes = statistics->getTickerCount(FLUSH_WRITE_BYTES);
-    if (trial->replay.cancelled) {
+    if (trial->replay.cancelled || Cancelled()) {
       trial->outcome = TrialResult::Outcome::kCancelled;
-    } else if (!s.ok()) {
+    } else if (watchdog.out_of_memory()) {
+      trial->outcome = TrialResult::Outcome::kMemory;
+    } else if (failed) {
       trial->outcome = TrialResult::Outcome::kFailed;
       trial->error = s.ToString();
     } else if (trial->replay.mismatches > 0) {
@@ -265,11 +363,13 @@ class SnapshotTrialRunner : public TrialRunner {
 
   void Close(std::unique_ptr<DB> db) {
     if (db != nullptr) {
+      ShutDown(db.get());
       CancelAllBackgroundWork(db.get(), true);
       db->Close().PermitUncheckedError();
       db.reset();
     }
     DeleteTree(setup_.fs.get(), setup_.dir).PermitUncheckedError();
+    ReleaseFreeMemory();
   }
 
   const TrialSetup setup_;
@@ -328,6 +428,10 @@ void TrialResult::WriteJson(JsonWriter* json) const {
     json->Key("flush_write_bytes").Uint(flush_write_bytes);
     json->Key("open_nanos").Uint(open_nanos);
   }
+  if (peak_resident_bytes > 0) {
+    json->Key("resident_bytes").Uint(resident_bytes);
+    json->Key("peak_resident_bytes").Uint(peak_resident_bytes);
+  }
   json->EndObject();
 }
 
@@ -353,6 +457,8 @@ const char* OutcomeName(TrialResult::Outcome outcome) {
       return "rewritten";
     case TrialResult::Outcome::kWrongResults:
       return "wrong-results";
+    case TrialResult::Outcome::kMemory:
+      return "memory";
     case TrialResult::Outcome::kFailed:
       return "failed";
     case TrialResult::Outcome::kCancelled:

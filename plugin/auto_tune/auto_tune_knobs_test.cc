@@ -992,6 +992,25 @@ TEST_F(KnobValidateTest, MemoryBudgetCountsMemtablesAndCaches) {
   one[number] = "1";
   EXPECT_EQ(MemoryBudget(one), base - memtables + 256 * kMB);
   EXPECT_EQ(MemoryBudget(Settings{}), 0u);
+
+  const std::string opts = "ColumnFamilyOptions.compression_opts.";
+  Settings dictionary = one;
+  dictionary["ColumnFamilyOptions.compression"] = "kLZ4Compression";
+  dictionary["ColumnFamilyOptions.bottommost_compression"] =
+      "kDisableCompressionOption";
+  dictionary[opts + "max_dict_bytes"] = "16384";
+  dictionary["DBOptions.max_background_jobs"] = "8";
+  dictionary["AdvancedColumnFamilyOptions.target_file_size_base"] =
+      std::to_string(64 * kMB);
+  const uint64_t without = MemoryBudget(one);
+  EXPECT_EQ(MemoryBudget(dictionary),
+            without + 2 * 256 * kMB + 6 * 2 * 64 * kMB);
+  dictionary[opts + "max_dict_buffer_bytes"] = std::to_string(4 * kMB);
+  EXPECT_EQ(MemoryBudget(dictionary), without + 8 * 4 * kMB);
+  dictionary["ColumnFamilyOptions.compression"] = "kNoCompression";
+  EXPECT_EQ(MemoryBudget(dictionary), without);
+  dictionary["ColumnFamilyOptions.bottommost_compression"] = "kZSTD";
+  EXPECT_EQ(MemoryBudget(dictionary), without + 6 * 4 * kMB);
 }
 
 TEST_F(KnobValidateTest, PolicyAndMachineChangeSeverity) {

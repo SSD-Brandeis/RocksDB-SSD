@@ -8,6 +8,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "file/file_util.h"
@@ -29,6 +30,7 @@
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/checkpoint.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/random.h"
 
@@ -521,6 +523,72 @@ TEST_F(TrialTest, CancelledTrialsStop) {
   EXPECT_TRUE(trials->results().empty());
 }
 
+TEST_F(TrialTest, TrialsStopNearTheMemoryCeiling) {
+  TrialSetup setup = MakeSetup(3);
+  setup.memory_ceiling = uint64_t{1} << 50;
+  {
+    std::unique_ptr<TrialRunner> trials;
+    ASSERT_OK(NewSnapshotTrialRunner(setup, &trials));
+    const TrialResult* result = nullptr;
+    ASSERT_OK(trials->Run(Settings(), &result));
+    EXPECT_EQ(result->outcome, TrialResult::Outcome::kMeasured)
+        << result->error;
+    EXPECT_GT(result->resident_bytes, 0u);
+    EXPECT_GT(result->peak_resident_bytes, 0u);
+  }
+  setup.memory_ceiling = 1;
+  std::unique_ptr<TrialRunner> trials;
+  ASSERT_OK(NewSnapshotTrialRunner(setup, &trials));
+  const TrialResult* result = nullptr;
+  ASSERT_OK(trials->Run(Settings(), &result));
+  EXPECT_EQ(result->outcome, TrialResult::Outcome::kMemory);
+  EXPECT_FALSE(result->measured());
+  EXPECT_EQ(result->replay.requests, 0u);
+  JsonWriter json;
+  result->WriteJson(&json);
+  EXPECT_NE(json.str().find("\"outcome\":\"memory\""), std::string::npos);
+}
+
+TEST_F(TrialTest, AStalledTrialStopsAtTheCap) {
+  const std::string path = dir_ + "/large.rec";
+  {
+    std::unique_ptr<RecordingWriter> writer;
+    ASSERT_OK(RecordingWriter::Create(fs_, path, true, 0, &writer));
+    uint64_t micros = 0;
+    for (int i = 0; i < 200; ++i) {
+      writer->Put(++micros, 0, Key(kKeys + 100 + i), std::string(4096, 'v'));
+    }
+    ASSERT_OK(writer->Finish());
+  }
+  TrialSetup setup = MakeSetup(3);
+  setup.recording = path;
+  setup.time_cap = 1.25;
+  std::unique_ptr<TrialRunner> trials;
+  ASSERT_OK(NewSnapshotTrialRunner(setup, &trials));
+  const TrialResult* result = nullptr;
+  ASSERT_OK(trials->Run(Settings(), &result));
+  ASSERT_EQ(result->outcome, TrialResult::Outcome::kMeasured) << result->error;
+
+  const std::chrono::seconds held(3);
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table:num_memtables",
+      [&](void*) { std::this_thread::sleep_for(held); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status s = trials->Run(
+      Settings{{kWriteBufferSize, "65536"},
+               {"AdvancedColumnFamilyOptions.arena_block_size", "8192"}},
+      &result);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  EXPECT_EQ(result->outcome, TrialResult::Outcome::kCapped) << result->error;
+  EXPECT_GT(result->stall_micros, 0u);
+  EXPECT_LT(result->replay.nanos,
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(held)
+                    .count()));
+}
+
 TEST_F(TrialTest, CallbacksRunForEveryTrial) {
   int before = 0;
   std::vector<std::string> outcomes;
@@ -685,6 +753,28 @@ class ChainTest : public testing::Test {
     DestroyDir(Env::Default(), dbname_).PermitUncheckedError();
   }
 
+  // Loads keys, shifts, runs a window of writes and reads and lets it end,
+  // which tunes it.
+  void TuneOneWindow() {
+    for (int i = 0; i < kKeys; ++i) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Value(i)));
+    }
+    ASSERT_OK(db_->Flush(FlushOptions()));
+    ASSERT_OK(static_cast<AutoTuneDB*>(db_.get())->NotifyShift());
+    for (int i = 0; i < 1000; ++i) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(kKeys + i), Value(i)));
+      std::string value;
+      ASSERT_OK(db_->Get(ReadOptions(), Key(i), &value));
+      EXPECT_TRUE(
+          db_->Get(ReadOptions(), "missing" + std::to_string(i), &value)
+              .IsNotFound());
+    }
+    clock_->Advance(std::chrono::seconds(60));
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), Key(1), &value));
+    ASSERT_OK(db_->Get(ReadOptions(), Key(2), &value));
+  }
+
   std::string dbname_;
   Options options_;
   AutoTuneOptions tuning_;
@@ -694,30 +784,21 @@ class ChainTest : public testing::Test {
   std::unique_ptr<DB> db_;
 };
 
+size_t Occurrences(const std::string& text, const std::string& part) {
+  size_t count = 0;
+  for (size_t at = text.find(part); at != std::string::npos;
+       at = text.find(part, at + part.size())) {
+    ++count;
+  }
+  return count;
+}
+
 TEST_F(ChainTest, TunesAWindowFromShiftToReport) {
   tuning_.memory_limit = uint64_t{4} << 30;
   ASSERT_OK(AutoTuneDB::Open(options_, tuning_, dbname_, &db_));
-  Settings live;
-  ASSERT_OK(ReadSettings(db_.get(), db_->DefaultColumnFamily(), &live));
-  const uint64_t held = MemoryBudget(live);
-  ASSERT_GT(held, 0u);
-  for (int i = 0; i < kKeys; ++i) {
-    ASSERT_OK(db_->Put(WriteOptions(), Key(i), Value(i)));
-  }
-  ASSERT_OK(db_->Flush(FlushOptions()));
+  TuneOneWindow();
   AutoTuneDB* tuned = static_cast<AutoTuneDB*>(db_.get());
-  ASSERT_OK(tuned->NotifyShift());
-  for (int i = 0; i < 1000; ++i) {
-    ASSERT_OK(db_->Put(WriteOptions(), Key(kKeys + i), Value(i)));
-    std::string value;
-    ASSERT_OK(db_->Get(ReadOptions(), Key(i), &value));
-    EXPECT_TRUE(db_->Get(ReadOptions(), "missing" + std::to_string(i), &value)
-                    .IsNotFound());
-  }
-  clock_->Advance(std::chrono::seconds(60));
   std::string value;
-  ASSERT_OK(db_->Get(ReadOptions(), Key(1), &value));
-  ASSERT_OK(db_->Get(ReadOptions(), Key(2), &value));
 
   const AutoTuneStatus status = tuned->GetAutoTuneStatus();
   EXPECT_EQ(status.tunings, 1u);
@@ -727,8 +808,21 @@ TEST_F(ChainTest, TunesAWindowFromShiftToReport) {
   EXPECT_NE(report.find("\"baseline\""), std::string::npos);
   EXPECT_NE(report.find("\"pruning\""), std::string::npos);
   EXPECT_NE(report.find("\"status\":\"OK\""), std::string::npos);
+  EXPECT_GT(Occurrences(report, "\"tuned\":true"), 5u);
+  EXPECT_EQ(Occurrences(report, "\"tuned\":false"), 0u);
+  const uint64_t ceiling = tuning_.memory_limit / 10 * 9;
+  EXPECT_NE(report.find("\"memory_ceiling_bytes\":" + std::to_string(ceiling)),
+            std::string::npos)
+      << report;
+  const std::string resident_key = "\"resident_bytes\":";
+  const size_t at = report.find(resident_key);
+  ASSERT_NE(at, std::string::npos) << report;
+  const uint64_t resident =
+      std::stoull(report.substr(at + resident_key.size()));
+  ASSERT_GT(resident, 0u);
+  ASSERT_LT(resident, ceiling);
   EXPECT_NE(report.find("\"trial_memory_bytes\":" +
-                        std::to_string(tuning_.memory_limit - held)),
+                        std::to_string(ceiling - resident)),
             std::string::npos)
       << report;
   const size_t trials = events_->Count("trial");
@@ -744,6 +838,17 @@ TEST_F(ChainTest, TunesAWindowFromShiftToReport) {
   EXPECT_TRUE(
       Env::Default()->FileExists(dbname_ + "/auto_tune/snapshot-1.trials")
           .IsNotFound());
+}
+
+TEST_F(ChainTest, TheTunerSearchesTheTopKnobsOfARanking) {
+  tuning_.selector = "random";
+  ASSERT_OK(AutoTuneDB::Open(options_, tuning_, dbname_, &db_));
+  TuneOneWindow();
+  const std::string report = events_->Last("tuning_finished");
+  ASSERT_NE(report, "") << events_->Last("tuning_failed");
+  EXPECT_EQ(Occurrences(report, "\"tuned\":true"),
+            static_cast<size_t>(AutoTuneOptions().top_knobs));
+  EXPECT_GT(Occurrences(report, "\"tuned\":false"), 0u);
 }
 
 }  // namespace auto_tune

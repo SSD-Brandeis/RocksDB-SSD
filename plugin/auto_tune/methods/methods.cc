@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 
 namespace ROCKSDB_NAMESPACE {
 namespace auto_tune {
@@ -10,6 +11,7 @@ namespace auto_tune {
 namespace {
 
 constexpr int kMoveRounds = 10;
+constexpr int kDrawRounds = 100;
 
 }  // namespace
 
@@ -99,6 +101,37 @@ Status RunMoves(const MethodContext& context, MethodTrials* trials,
   }
   *kept = MoveChange(*context.space, current, values);
   return Status::OK();
+}
+
+Settings RepairedChange(const MethodContext& context, std::vector<double> u,
+                        Random64* random) {
+  const Space& space = *context.space;
+  const Settings& current = context.trials->current();
+  std::map<std::string, size_t> index;
+  for (size_t i = 0; i < space.dimensions.size(); ++i) {
+    index[space.dimensions[i].knob->name] = i;
+  }
+  for (int round = 0; round < kDrawRounds; ++round) {
+    const Settings change = ChangeAt(space, current, u);
+    const std::vector<Issue> issues =
+        Validate(current, change, context.machine, context.policy);
+    if (Runnable(issues)) {
+      return change;
+    }
+    for (const Issue& issue : issues) {
+      if (issue.severity != Severity::kError) {
+        continue;
+      }
+      for (const std::string& knob : issue.knobs) {
+        const std::map<std::string, size_t>::const_iterator found =
+            index.find(knob);
+        if (found != index.end()) {
+          u[found->second] = Unit(random);
+        }
+      }
+    }
+  }
+  return Settings();
 }
 
 int Direction(double up, double down) {

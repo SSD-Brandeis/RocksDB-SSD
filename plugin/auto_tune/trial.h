@@ -40,6 +40,8 @@ struct TrialResult {
     kRewritten,
     // Reads found or missed other keys than the application's did.
     kWrongResults,
+    // Stopped because the process came near its memory limit.
+    kMemory,
     kFailed,
     kCancelled,
   };
@@ -59,6 +61,10 @@ struct TrialResult {
   uint64_t flush_write_bytes = 0;
   // Branching the snapshot and opening it, before the change.
   uint64_t open_nanos = 0;
+  // The memory the process held before the replay and the most it held
+  // during it (zero where unknown).
+  uint64_t resident_bytes = 0;
+  uint64_t peak_resident_bytes = 0;
 
   bool measured() const {
     return outcome == Outcome::kMeasured || outcome == Outcome::kCapped;
@@ -120,7 +126,11 @@ struct TrialSetup {
   Machine machine{};
   ValidationPolicy policy{};
   // A trial stops once it has run this multiple of the baseline's time.
+  // Writes stalled past it are woken by shutting the trial's database down.
   double time_cap = 1.25;
+  // A trial stops once the process holds this much memory. Zero means no
+  // limit.
+  uint64_t memory_ceiling = 0;
   // Trials that replay, the baseline included. Changes refused before the
   // replay cost nothing.
   uint64_t budget = 0;

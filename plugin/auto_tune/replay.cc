@@ -76,7 +76,7 @@ class Replayer {
           result_->cancelled = true;
           break;
         }
-        if (Clock::now() >= deadline) {
+        if (Clock::now() >= deadline || Stopped()) {
           result_->truncated = true;
           break;
         }
@@ -92,6 +92,10 @@ class Replayer {
         s = Apply(record, reader->record_values());
       }
       if (!s.ok()) {
+        if (Stopped()) {
+          result_->truncated = true;
+          s = Status::OK();
+        }
         break;
       }
     }
@@ -107,6 +111,10 @@ class Replayer {
   }
 
  private:
+  bool Stopped() const {
+    return options_.stop != nullptr && options_.stop->load();
+  }
+
   Status Family(uint32_t id) const {
     return id == 0 ? Status::OK()
                    : Status::NotSupported(

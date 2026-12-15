@@ -6,6 +6,7 @@
 
 #include "plugin/auto_tune/change.h"
 #include "plugin/auto_tune/json.h"
+#include "plugin/auto_tune/memory.h"
 #include "plugin/auto_tune/methods/methods.h"
 #include "plugin/auto_tune/prune.h"
 #include "plugin/auto_tune/settings.h"
@@ -21,6 +22,8 @@ namespace auto_tune {
 namespace {
 
 constexpr uint64_t kTunerSeedOffset = 0x9e3779b97f4a7c15ull;
+// A trial stops once the process holds this share of the memory limit.
+constexpr uint64_t kCeilingTenths = 9;
 
 class ChainTuning : public Tuning {
  public:
@@ -41,11 +44,15 @@ class ChainTuning : public Tuning {
     json.Key("tuner").String(tuner_->Name());
     json.Key("seed").Uint(seed_ + window.number);
     Machine machine{};
-    Status s = TrialMachine(live, &machine);
+    uint64_t resident = 0;
+    uint64_t ceiling = 0;
+    Status s = TrialMachine(live, &machine, &resident, &ceiling);
     const ValidationPolicy policy{options_.relax_doc};
     std::unique_ptr<TrialRunner> trials;
     if (s.ok()) {
       json.Key("trial_memory_bytes").Uint(machine.memory_bytes);
+      json.Key("resident_bytes").Uint(resident);
+      json.Key("memory_ceiling_bytes").Uint(ceiling);
       TrialSetup setup;
       setup.live = live;
       setup.fs = live->GetEnv()->GetFileSystem();
@@ -55,6 +62,7 @@ class ChainTuning : public Tuning {
       setup.machine = machine;
       setup.policy = policy;
       setup.time_cap = options_.trial_time_cap;
+      setup.memory_ceiling = ceiling;
       setup.budget = static_cast<uint64_t>(options_.trial_budget) + Reserve();
       setup.cancel = &cancel;
       setup.before_trial = options_.before_trial;
@@ -101,20 +109,27 @@ class ChainTuning : public Tuning {
   }
 
  private:
-  // The machine trials are checked against. A trial runs beside the live
-  // database, so it has only the memory the live one's memtables and caches
-  // leave.
-  Status TrialMachine(DB* live, Machine* machine) const {
+  // The machine trials are checked against, and the memory at which a trial
+  // stops (zero without a memory limit). A trial runs beside the live
+  // database, which holds still while it is tuned, so its candidates get
+  // what the process does not hold yet (where that is unknown, what the live
+  // database's memtables and caches leave).
+  Status TrialMachine(DB* live, Machine* machine, uint64_t* resident,
+                      uint64_t* ceiling) const {
     *machine = Machine::Detect();
+    *ceiling = 0;
     if (options_.memory_limit > 0) {
       machine->memory_bytes = options_.memory_limit;
+      *ceiling = options_.memory_limit / 10 * kCeilingTenths;
     }
+    ReleaseFreeMemory();
+    *resident = ResidentBytes();
     Settings current;
     const Status s = ReadSettings(live, live->DefaultColumnFamily(), &current);
     if (s.ok() && machine->memory_bytes > 0) {
-      const uint64_t held = MemoryBudget(current);
-      machine->memory_bytes =
-          held < machine->memory_bytes ? machine->memory_bytes - held : 1;
+      const uint64_t top = *ceiling > 0 ? *ceiling : machine->memory_bytes;
+      const uint64_t held = *resident > 0 ? *resident : MemoryBudget(current);
+      machine->memory_bytes = held < top ? top - held : 1;
     }
     return s;
   }
@@ -177,7 +192,7 @@ class ChainTuning : public Tuning {
     if (!s.ok() && !s.IsIncomplete()) {
       return s;
     }
-    const size_t top = options_.top_knobs > 0
+    const size_t top = options_.top_knobs > 0 && selector_->Ranks()
                            ? std::min(ranked.size(),
                                       static_cast<size_t>(options_.top_knobs))
                            : ranked.size();
@@ -374,12 +389,20 @@ Status NewChainTuning(const AutoTuneOptions& options,
     return Status::InvalidArgument(
         "AutoTuneOptions::confirm_trials must be at least 1");
   }
-  if (options.selector == "callback" && options.knob_ranker == nullptr) {
+  if ((options.selector == "callback" || options.screen == "callback") &&
+      options.knob_ranker == nullptr) {
     return Status::InvalidArgument(
-        "AutoTuneOptions::selector callback needs a knob_ranker");
+        "AutoTuneOptions::selector or screen callback needs a knob_ranker");
   }
   std::unique_ptr<KnobSelector> selector;
   Status s = NewKnobSelector(options.selector, &selector);
+  if (s.ok() && !options.screen.empty()) {
+    std::unique_ptr<KnobSelector> screen;
+    s = NewKnobSelector(options.screen, &screen);
+    if (s.ok()) {
+      selector = NewScreenedSelector(std::move(screen), std::move(selector));
+    }
+  }
   std::unique_ptr<Tuner> tuner;
   if (s.ok()) {
     s = NewTuner(options.tuner, &tuner);

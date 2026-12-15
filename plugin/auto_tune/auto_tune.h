@@ -84,10 +84,16 @@ struct AutoTuneOptions {
   // go to the selector, which ranks them; the tuner searches the top ones.
   // Selectors: "all" (every knob, no trials), "random" (a random order, no
   // trials), "group_screening", "plackett_burman",
-  // "plackett_burman_foldover", "lasso", "callback" (knob_ranker). Tuners:
-  // "random", "gp_bo".
+  // "plackett_burman_foldover", "lasso", "morris", "sequential_bifurcation",
+  // "random_forest", "fanova", "callback" (knob_ranker). Tuners: "random",
+  // "gp_bo".
   std::string selector = "all";
   std::string tuner = "random";
+
+  // A selector that screens the knobs first, on half of the selection
+  // budget; `selector` then ranks only the ones it found to matter. Empty
+  // means none.
+  std::string screen;
 
   // Ranks the knobs for selector "callback".
   std::shared_ptr<AutoTuneKnobRanker> knob_ranker;
@@ -99,8 +105,9 @@ struct AutoTuneOptions {
   // Most of the budget the selector may use.
   double selection_share = 0.5;
 
-  // Knobs the tuner searches: the selector's top ones. Zero means all.
-  int top_knobs = 0;
+  // Knobs the tuner searches: the selector's top ones. Zero means all; the
+  // "all" selector always passes every knob.
+  int top_knobs = 5;
 
   // A branch of the knob tree is dropped when its share of the window is
   // below this: reads by their share of the baseline trial's time, writes by
@@ -135,10 +142,11 @@ struct AutoTuneOptions {
   // as fast as the tuned window is below this level.
   double keep_level = 0.0;
 
-  // Memory the database may use, which candidates are validated against.
+  // Memory the process may use, which candidates are validated against.
   // Zero means the machine's physical memory. A trial runs beside the live
-  // database, so its candidates get only what the live database's memtables
-  // and caches leave of it.
+  // database, which holds still while it is tuned, so its candidates get
+  // what the process does not hold yet of 0.9 of the limit, and a trial
+  // stops (outcome "memory") once the process holds that much.
   uint64_t memory_limit = 0;
 
   // Bounds and rules stated only in RocksDB's documentation warn instead of

@@ -35,5 +35,8 @@ double WilsonLowerBound(uint64_t wins, uint64_t n, double z);
 // A standard normal draw.
 double Normal(Random64* random);
 
+// 0 .. n - 1 in a random order (Fisher-Yates).
+std::vector<size_t> Permutation(size_t n, Random64* random);
+
 }  // namespace auto_tune
 }  // namespace ROCKSDB_NAMESPACE

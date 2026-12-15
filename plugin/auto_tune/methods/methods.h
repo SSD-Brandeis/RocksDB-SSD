@@ -12,6 +12,9 @@
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+class Random64;
+
 namespace auto_tune {
 
 // What a tuning optimizes, and what a winner must not break.
@@ -91,6 +94,9 @@ class KnobSelector {
   virtual const char* Name() const = 0;
   virtual Status Select(const MethodContext& context,
                         std::vector<RankedKnob>* ranked) = 0;
+  // Whether its order says which knobs matter, so the tuner gets only the
+  // first AutoTuneOptions::top_knobs.
+  virtual bool Ranks() const { return true; }
 };
 
 // Searches the selected knobs for better options by running trials. The
@@ -114,6 +120,15 @@ class Tuner {
 //   plackett_burman_foldover  the same with its foldover (twice the runs)
 //   lasso                     a Latin hypercube sample, ranked by the lasso's
 //                             coefficients (lambda by cross-validation)
+//   morris                    Morris elementary effects on spread-out
+//                             trajectories; knobs share factors by group
+//                             when the budget is short
+//   sequential_bifurcation    groups of knobs moved together, split in half
+//                             while their summed effect matters
+//   random_forest             a Latin hypercube sample, ranked by a random
+//                             forest's permutation importance
+//   fanova                    a Latin hypercube sample, ranked by the main
+//                             effects of a random forest fitted to it
 //   callback                  AutoTuneOptions::knob_ranker ranks them
 Status NewKnobSelector(const std::string& name,
                        std::unique_ptr<KnobSelector>* selector);
@@ -126,8 +141,17 @@ std::unique_ptr<KnobSelector> NewAllSelector();
 std::unique_ptr<KnobSelector> NewGroupScreening();
 std::unique_ptr<KnobSelector> NewPlackettBurman(bool foldover);
 std::unique_ptr<KnobSelector> NewLassoSelector();
+std::unique_ptr<KnobSelector> NewMorrisSelector();
+std::unique_ptr<KnobSelector> NewSequentialBifurcation();
+std::unique_ptr<KnobSelector> NewRandomForestSelector();
+std::unique_ptr<KnobSelector> NewFanovaSelector();
 std::unique_ptr<KnobSelector> NewRandomSelector();
 std::unique_ptr<KnobSelector> NewCallbackSelector();
+// Screens the knobs with `screen` on half the budget, then has `ranker` rank,
+// on the rest, only the knobs the screen found to matter (importance above
+// zero), or all of them when it found none (AutoTuneOptions::screen).
+std::unique_ptr<KnobSelector> NewScreenedSelector(
+    std::unique_ptr<KnobSelector> screen, std::unique_ptr<KnobSelector> ranker);
 std::unique_ptr<Tuner> NewRandomTuner();
 std::unique_ptr<Tuner> NewGpBoTuner();
 
@@ -137,6 +161,12 @@ std::unique_ptr<Tuner> NewGpBoTuner();
 // was left to change.
 Status RunMoves(const MethodContext& context, MethodTrials* trials,
                 Settings values, const TrialResult** result, Settings* kept);
+
+// The change at `u` (ChangeAt), the knobs its validation errors name drawn
+// again until validation accepts it; empty when that fails 100 times or the
+// change is empty.
+Settings RepairedChange(const MethodContext& context, std::vector<double> u,
+                        Random64* random);
 
 // The direction that helps a number or a boolean from the effects (log
 // scores against the baseline, NaN when unknown) of its up and down moves;
