@@ -9,6 +9,7 @@
 
 #include "plugin/auto_tune/auto_tune_test_util.h"
 #include "plugin/auto_tune/chain.h"
+#include "plugin/auto_tune/json.h"
 #include "plugin/auto_tune/methods/math/design.h"
 #include "plugin/auto_tune/methods/math/forest.h"
 #include "plugin/auto_tune/methods/math/gp.h"
@@ -470,6 +471,162 @@ TEST(SignalsTest, GroupsGetTheTimeTheyCanActOn) {
   EXPECT_NEAR(relevance["filters"], 0.6 / 2.0, 1e-9);
 }
 
+namespace {
+
+// A one-second baseline: 0.6 s of point reads (0.2 s of them reading 1000
+// blocks, 3000 data blocks found in the cache, 800 of the 4000 accesses in
+// files without the key) and 0.3 s of writes, 0.2 s of them stalled, 90% on
+// L0. Compactions kept two slots a quarter busy, half of it on the CPU.
+TrialResult CostBaseline() {
+  TrialResult baseline = Measured(1e6, 0.2);
+  baseline.replay.read_nanos = 600000000;
+  baseline.replay.write_nanos = 300000000;
+  TrialResult::Counters& c = baseline.counters;
+  c.block_reads = 1000;
+  c.block_read_micros = 200000;
+  c.data_block_hits = 3000;
+  c.file_hits = 3200;
+  c.l0_stall_nanos = 90000000;
+  c.memtable_stall_nanos = 10000000;
+  c.compaction_micros = 500000;
+  c.compaction_cpu_micros = 250000;
+  c.flush_micros = 100000;
+  return baseline;
+}
+
+Space CostSpace() {
+  return BuildSpace(Knobs({kBloomBits, kBlockSize, kWriteBufferSize,
+                           kBackgroundJobs, kL0Trigger}),
+                    Defaults(), UnknownMachine(), ValidationPolicy{false});
+}
+
+}  // namespace
+
+TEST(CostsTest, AGhostCacheTellsWhatALargerCacheWouldServe) {
+  std::vector<std::string> keys;
+  for (int round = 0; round < 10; ++round) {
+    for (int key = 0; key < 8; ++key) {
+      keys.push_back("k" + std::to_string(key));
+    }
+  }
+  // Eight keys in a loop: four slots miss every time, sixteen only the
+  // first round; a row cache of one slot grown to four still misses.
+  CacheGain gain = MeasureCacheGain(keys, 4, 1, 4.0);
+  EXPECT_EQ(gain.grown, 4.0);
+  EXPECT_NEAR(gain.block, 0.9, 1e-9);
+  EXPECT_NEAR(gain.row, 0.0, 1e-9);
+  gain = MeasureCacheGain(keys, 4, 2, 4.0);
+  EXPECT_NEAR(gain.row, 0.9, 1e-9);
+  gain = MeasureCacheGain(keys, 4, 0, 4.0);
+  EXPECT_EQ(gain.row, 0.0);
+  // A cache that already holds every key gains nothing.
+  gain = MeasureCacheGain(keys, 8, 8, 4.0);
+  EXPECT_NEAR(gain.block, 0.0, 1e-9);
+  EXPECT_NEAR(gain.row, 0.0, 1e-9);
+  gain = MeasureCacheGain({}, 4, 4, 4.0);
+  EXPECT_EQ(gain.block, 0.0);
+}
+
+TEST(CostsTest, TheBaselineSplitsIntoCostsGroupsCanActOn) {
+  CacheGain gain;
+  gain.block = 0.5;
+  const Costs costs = MeasureCosts(CostBaseline(), gain, 2, 1);
+  EXPECT_NEAR(costs.whole, 1e9, 1.0);
+  // 800 wasted probes, each a quarter of a 200 us read plus 100 us of CPU.
+  EXPECT_NEAR(costs.share(Cost::kWastedProbes), 0.12, 1e-9);
+  EXPECT_NEAR(costs.share(Cost::kBlockRereads), 0.1, 1e-9);
+  EXPECT_NEAR(costs.share(Cost::kRowRereads), 0.0, 1e-9);
+  EXPECT_NEAR(costs.share(Cost::kScanReads), 0.0, 1e-9);
+  EXPECT_NEAR(costs.share(Cost::kReadCpu), 0.4, 1e-9);
+  EXPECT_NEAR(costs.share(Cost::kMetadataMisses), 0.0, 1e-9);
+  EXPECT_NEAR(costs.share(Cost::kL0Stalls), 0.18, 1e-9);
+  EXPECT_NEAR(costs.share(Cost::kMemtableStalls), 0.02, 1e-9);
+  EXPECT_NEAR(costs.share(Cost::kWrites), 0.1, 1e-9);
+  EXPECT_NEAR(costs.compaction_busy, 0.25, 1e-9);
+  EXPECT_NEAR(costs.flush_busy, 0.1, 1e-9);
+  EXPECT_NEAR(costs.compaction_cpu, 0.5, 1e-9);
+
+  std::map<std::string, GroupCost> groups = GroupCosts(CostSpace(), costs);
+  ASSERT_EQ(groups.size(), 5u);
+  EXPECT_NEAR(groups["data-block-format"].share, 0.4, 1e-9);
+  EXPECT_NEAR(groups["data-block-format"].rank, 0.4, 1e-9);
+  EXPECT_NEAR(groups["compaction-triggers"].share, 0.3, 1e-9);
+  EXPECT_NEAR(groups["compaction-triggers"].cap, 1.0 / 0.7, 1e-9);
+  EXPECT_NEAR(groups["compaction-triggers"].rank, 0.18, 1e-9);
+  EXPECT_NEAR(groups["filters"].rank, 0.12, 1e-9);
+  // Compaction threads act on the L0 stalls as far as compactions kept their
+  // slots busy.
+  EXPECT_NEAR(groups["compaction-threads"].share, 0.2, 1e-9);
+  EXPECT_NEAR(groups["compaction-threads"].rank, 0.18 * 0.25, 1e-9);
+  EXPECT_NEAR(groups["memtable-size"].cap, 1.0 / 0.98, 1e-9);
+  for (const std::pair<const std::string, GroupCost>& group : groups) {
+    EXPECT_TRUE(group.second.tagged) << group.first;
+  }
+
+  JsonWriter json;
+  WriteCostsJson(gain, costs, groups, &json);
+  EXPECT_NE(json.str().find("\"read_cpu\":0.4"), std::string::npos)
+      << json.str();
+  EXPECT_NE(json.str().find("\"filters\":{\"tagged\":true"),
+            std::string::npos)
+      << json.str();
+
+  // Without a replay there is nothing to split.
+  const Costs none = MeasureCosts(TrialResult(), gain, 2, 1);
+  EXPECT_EQ(none.whole, 0.0);
+  groups = GroupCosts(CostSpace(), none);
+  EXPECT_FALSE(groups["filters"].tagged);
+  EXPECT_EQ(groups["filters"].cap, 1.0);
+}
+
+TEST(SelectorTest, GroupScreeningFollowsTheCosts) {
+  CacheGain gain;
+  gain.block = 0.5;
+  const Space space = CostSpace();
+  const std::map<std::string, GroupCost> costs =
+      GroupCosts(space, MeasureCosts(CostBaseline(), gain, 2, 1));
+  const std::function<std::vector<Settings>(
+      const std::function<double(const Settings&)>&)>
+      screen = [&](const std::function<double(const Settings&)>& surface) {
+        const uint64_t seed = TimeSeed();
+        SCOPED_TRACE("seed=" + std::to_string(seed));
+        SurfaceRunner trials(Defaults(), 20, surface, 0.0, seed);
+        Harness harness(space, &trials, 19, seed);
+        harness.context.costs = &costs;
+        std::unique_ptr<KnobSelector> selector;
+        EXPECT_OK(NewKnobSelector("group_screening", &selector));
+        std::vector<RankedKnob> ranked;
+        EXPECT_OK(selector->Select(harness.context, &ranked));
+        std::vector<Settings> screened;
+        for (const TrialResult* trial : trials.results()) {
+          if (!trial->change.empty() && trial->measured()) {
+            screened.push_back(trial->change);
+          }
+        }
+        return screened;
+      };
+
+  // Nothing gains: every group whose cap reaches 5% is screened by rank,
+  // and the memtable size (cap 1.02) is not.
+  std::vector<Settings> screened =
+      screen([](const Settings&) { return 1e5; });
+  const std::vector<std::string> expected = {kBlockSize, kL0Trigger,
+                                             kBloomBits, kBackgroundJobs};
+  ASSERT_EQ(screened.size(), 2 * expected.size());
+  for (size_t i = 0; i < screened.size(); ++i) {
+    EXPECT_EQ(screened[i].count(expected[i / 2]), 1u)
+        << "trial " << i << " should move " << expected[i / 2];
+    EXPECT_EQ(screened[i].count(kWriteBufferSize), 0u);
+  }
+
+  // Smaller blocks gain more than any group left could: screening stops.
+  screened = screen([](const Settings& s) {
+    return 1e5 * std::exp(-0.6 * std::log2(Number(s, kBlockSize) / 4096.0));
+  });
+  ASSERT_EQ(screened.size(), 2u);
+  EXPECT_EQ(screened[0].count(kBlockSize), 1u);
+}
+
 TEST(MethodsTest, BuiltInMethodsByName) {
   for (const char* name :
        {"all", "random", "group_screening", "plackett_burman",
@@ -495,7 +652,10 @@ TEST(MethodsTest, BuiltInMethodsByName) {
   options.selector = "callback";
   options.knob_ranker = std::make_shared<FixedRanker>(Status::OK());
   ASSERT_OK(NewChainTuning(options, &chain));
+  options.group_order = "costs";
+  ASSERT_OK(NewChainTuning(options, &chain));
   const std::vector<std::function<void(AutoTuneOptions*)>> invalid = {
+      [](AutoTuneOptions* o) { o->group_order = "rank"; },
       [](AutoTuneOptions* o) { o->trial_budget = 0; },
       [](AutoTuneOptions* o) { o->selection_share = 1.5; },
       [](AutoTuneOptions* o) { o->prune_share = -0.1; },

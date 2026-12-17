@@ -98,7 +98,13 @@ struct AutoTuneOptions {
   // The order group_screening screens knob groups in: "random", or
   // "signals", most of the baseline trial's time the group can act on first
   // (point reads, scans, unstalled writes, or the stalls and debt compaction
-  // leaves), with every fourth group drawn at random.
+  // leaves), with every fourth group drawn at random; or "costs": the
+  // baseline trial's time is split into costs (wasted probes, block and row
+  // re-reads a cache four times larger would serve, scan reads, read CPU,
+  // index and filter misses, stalls by cause, writes), each group is bounded
+  // by the costs it can act on, the groups whose bound is below
+  // min_improvement are skipped, and screening stops once a move beats every
+  // bound left. The costs are in the tuning report.
   std::string group_order = "random";
 
   // Ranks the knobs for selector "callback".
@@ -131,14 +137,18 @@ struct AutoTuneOptions {
 
   // A trial's score counts the compaction debt it leaves: its operations over
   // its replay time plus the time repaying the debt it added would take, at
-  // the rate the baseline trial's compactions read. False scores raw
-  // throughput.
+  // the rate the baseline trial's compactions read. The debt is measured
+  // after the trial's options are put back to the current ones, so options
+  // that change how debt is computed (level sizes, compaction style) are
+  // weighed by the same rule. False scores raw throughput.
   bool count_debt = true;
 
   // The best trial and the current options are each measured this many times
-  // in all, alternating, and the best is applied only if the geometric mean
-  // of its rates still beats theirs. One applies the best single trial. The
-  // repeats come on top of trial_budget.
+  // less one more, alternating, and the best is applied only if the geometric
+  // mean of its repeats' rates beats that of the current options' repeats.
+  // The earlier trials do not count: the best was picked for its score, and
+  // the first trial of a window reads a cold snapshot. One applies the best
+  // single trial. The repeats come on top of trial_budget.
   int confirm_trials = 3;
 
   // After a change is applied, the live database's throughput in the

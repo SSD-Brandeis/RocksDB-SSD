@@ -5,17 +5,20 @@
 #include <functional>
 #include <map>
 
+#include "db/db_impl/db_impl.h"
 #include "plugin/auto_tune/change.h"
 #include "plugin/auto_tune/json.h"
 #include "plugin/auto_tune/memory.h"
 #include "plugin/auto_tune/methods/methods.h"
 #include "plugin/auto_tune/prune.h"
+#include "plugin/auto_tune/recording.h"
 #include "plugin/auto_tune/settings.h"
 #include "plugin/auto_tune/space.h"
 #include "plugin/auto_tune/trial.h"
 #include "plugin/auto_tune/validate.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/table.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace auto_tune {
@@ -27,6 +30,38 @@ constexpr uint64_t kTunerSeedOffset = 0x9e3779b97f4a7c15ull;
 constexpr uint64_t kCeilingTenths = 9;
 // With a memory limit, trials stop once one leaves this much behind.
 constexpr uint64_t kKeptLimit = uint64_t{64} << 20;
+// The caches the cost order weighs are this many times the live ones.
+constexpr double kCacheGrown = 4.0;
+
+// The window's point-read keys in order, and the mean size of a row a Get
+// found.
+Status ReadPointKeys(const std::shared_ptr<FileSystem>& fs,
+                     const std::string& path, std::vector<std::string>* keys,
+                     double* row_bytes) {
+  std::unique_ptr<RecordingReader> reader;
+  Status s = RecordingReader::Open(fs, path, &reader);
+  if (!s.ok()) {
+    return s;
+  }
+  Record record;
+  uint64_t rows = 0;
+  double bytes = 0.0;
+  while (reader->Next(&record)) {
+    if (record.type == RecordType::kGet) {
+      if (record.found) {
+        ++rows;
+        bytes += static_cast<double>(record.key.size() + record.value_size);
+      }
+      keys->push_back(std::move(record.key));
+    } else if (record.type == RecordType::kMultiGet) {
+      for (std::string& key : record.keys) {
+        keys->push_back(std::move(key));
+      }
+    }
+  }
+  *row_bytes = rows > 0 ? bytes / static_cast<double>(rows) : 0.0;
+  return reader->status();
+}
 
 class ChainTuning : public Tuning {
  public:
@@ -213,6 +248,14 @@ class ChainTuning : public Tuning {
     if (options_.group_order == "signals") {
       context.relevance = &relevance;
     }
+    std::map<std::string, GroupCost> costs;
+    if (options_.group_order == "costs") {
+      s = WindowCosts(window, live, *baseline, space, &costs, json);
+      if (!s.ok()) {
+        return s;
+      }
+      context.costs = &costs;
+    }
     std::vector<RankedKnob> ranked;
     s = selector_->Select(context, &ranked);
     json->Key("selector_status").String(s.ToString());
@@ -289,6 +332,50 @@ class ChainTuning : public Tuning {
     return ApplyToLive(live, trials->current(), winner->change, json);
   }
 
+  // What each group of the space can act on in the baseline trial, from the
+  // window's point reads and the live caches, compaction and flush slots.
+  static Status WindowCosts(const Window& window, DB* live,
+                            const TrialResult& baseline, const Space& space,
+                            std::map<std::string, GroupCost>* groups,
+                            JsonWriter* json) {
+    CacheGain gain;
+    {
+      std::vector<std::string> keys;
+      double row_bytes = 0.0;
+      const Status s = ReadPointKeys(live->GetEnv()->GetFileSystem(),
+                                     window.recording, &keys, &row_bytes);
+      if (!s.ok()) {
+        return s;
+      }
+      const Options options = live->GetOptions();
+      uint64_t block_slots = 0;
+      const BlockBasedTableOptions* table =
+          options.table_factory == nullptr
+              ? nullptr
+              : options.table_factory->GetOptions<BlockBasedTableOptions>();
+      if (table != nullptr && !table->no_block_cache &&
+          table->block_cache != nullptr && table->block_size > 0) {
+        block_slots = table->block_cache->GetCapacity() / table->block_size;
+      }
+      uint64_t row_slots = 0;
+      if (options.row_cache != nullptr && row_bytes > 0.0) {
+        row_slots = static_cast<uint64_t>(
+            static_cast<double>(options.row_cache->GetCapacity()) / row_bytes);
+      }
+      gain = MeasureCacheGain(keys, block_slots, row_slots, kCacheGrown);
+    }
+    const DBOptions db = live->GetDBOptions();
+    const DBImpl::BGJobLimits limits = DBImpl::GetBGJobLimits(
+        db.max_background_flushes, db.max_background_compactions,
+        db.max_background_jobs, true);
+    const Costs costs = MeasureCosts(baseline, gain, limits.max_compactions,
+                                     limits.max_flushes);
+    *groups = GroupCosts(space, costs);
+    json->Key("costs");
+    WriteCostsJson(gain, costs, *groups, json);
+    return Status::OK();
+  }
+
   // Trials kept back from the methods for the confirmation.
   uint64_t Reserve() const {
     return options_.confirm_trials > 1
@@ -296,11 +383,15 @@ class ChainTuning : public Tuning {
                : 0;
   }
 
-  // Measures the winner and the current options again, alternating, until
-  // each has confirm_trials trials, and whether the winner still beats them.
+  // Measures the winner and the current options again, alternating,
+  // confirm_trials - 1 times each, and whether the winner's repeats beat the
+  // current options' repeats. Only repeats count: the first trial of the
+  // window is the first to read its snapshot, and the winner was picked for
+  // its score.
   Status Confirm(TrialRunner* trials, const TrialResult& winner,
                  const Objective& objective, bool* confirmed,
                  JsonWriter* json) {
+    const size_t before = trials->results().size();
     Status s;
     for (int i = 1; s.ok() && i < options_.confirm_trials; ++i) {
       const TrialResult* result = nullptr;
@@ -313,7 +404,9 @@ class ChainTuning : public Tuning {
     const std::string baseline_key = ChangeKey(Settings());
     std::vector<const TrialResult*> mine;
     std::vector<const TrialResult*> theirs;
-    for (const TrialResult* trial : trials->results()) {
+    const std::vector<const TrialResult*>& results = trials->results();
+    for (size_t i = before; i < results.size(); ++i) {
+      const TrialResult* trial = results[i];
       const std::string key = ChangeKey(trial->change);
       if (key == winner_key) {
         mine.push_back(trial);
@@ -337,6 +430,9 @@ class ChainTuning : public Tuning {
     list("winner_trials", mine);
     list("baseline_trials", theirs);
     double log_gain = 0.0;
+    if (mine.empty() || theirs.empty()) {
+      *confirmed = false;
+    }
     for (const TrialResult* trial : mine) {
       log_gain += std::log(std::max(objective.Score(*trial), 1e-300)) /
                   static_cast<double>(mine.size());
@@ -422,9 +518,10 @@ Status NewChainTuning(const AutoTuneOptions& options,
     return Status::InvalidArgument(
         "AutoTuneOptions::confirm_trials must be at least 1");
   }
-  if (options.group_order != "random" && options.group_order != "signals") {
+  if (options.group_order != "random" && options.group_order != "signals" &&
+      options.group_order != "costs") {
     return Status::InvalidArgument(
-        "AutoTuneOptions::group_order must be random or signals");
+        "AutoTuneOptions::group_order must be random, signals or costs");
   }
   if ((options.selector == "callback" || options.screen == "callback") &&
       options.knob_ranker == nullptr) {

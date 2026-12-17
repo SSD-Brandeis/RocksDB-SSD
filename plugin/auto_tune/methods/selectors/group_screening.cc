@@ -42,7 +42,8 @@ struct Effects {
 // current options; every group that changes the score splits into its
 // knobs, each moved up and down. Groups are screened in a random order, so
 // a budget too small for all of them is not spent on the same ones every
-// time, or, with MethodContext::relevance, most relevant first.
+// time, or, with MethodContext::relevance, most relevant first, or, with
+// MethodContext::costs, by the costs each group can act on.
 class GroupScreening : public KnobSelector {
  public:
   const char* Name() const override { return "group_screening"; }
@@ -74,7 +75,10 @@ class GroupScreening : public KnobSelector {
     for (size_t i = order.size(); i > 1; --i) {
       std::swap(order[i - 1], order[random.Uniform(i)]);
     }
-    if (context.relevance != nullptr) {
+    if (context.costs != nullptr) {
+      order = CostOrder(*context.costs, context.objective->min_improvement,
+                        std::move(order));
+    } else if (context.relevance != nullptr) {
       order = SignalOrder(*context.relevance, std::move(order), &random);
     }
 
@@ -104,13 +108,23 @@ class GroupScreening : public KnobSelector {
           return status;
         };
 
+    double best = 0.0;
     for (size_t g = 0; s.ok() && g < order.size(); ++g) {
+      if (context.costs != nullptr && best > 0.0 &&
+          std::exp(best) >= RemainingCap(*context.costs, order, g)) {
+        break;
+      }
       Effects& effects = groups[order[g]];
       s = move(members[order[g]], 1, &effects.up);
       if (s.ok()) {
         s = move(members[order[g]], -1, &effects.down);
       }
       effects.measured = s.ok();
+      for (double effect : {effects.up, effects.down}) {
+        if (!std::isnan(effect)) {
+          best = std::max(best, effect);
+        }
+      }
     }
     std::vector<std::string> split;
     for (const std::string& group : order) {
@@ -184,6 +198,46 @@ class GroupScreening : public KnobSelector {
       shuffled.erase(shuffled.begin() + static_cast<std::ptrdiff_t>(next));
     }
     return order;
+  }
+
+  // `shuffled` with the tagged groups whose cap reaches 1 + min_improvement
+  // first, by rank (ties keep their random order), then the untagged ones.
+  static std::vector<std::string> CostOrder(
+      const std::map<std::string, GroupCost>& costs, double min_improvement,
+      const std::vector<std::string>& shuffled) {
+    std::vector<std::string> tagged;
+    std::vector<std::string> untagged;
+    for (const std::string& group : shuffled) {
+      const std::map<std::string, GroupCost>::const_iterator found =
+          costs.find(group);
+      if (found == costs.end() || !found->second.tagged) {
+        untagged.push_back(group);
+      } else if (found->second.cap >= 1.0 + min_improvement) {
+        tagged.push_back(group);
+      }
+    }
+    std::stable_sort(tagged.begin(), tagged.end(),
+                     [&](const std::string& a, const std::string& b) {
+                       return costs.at(a).rank > costs.at(b).rank;
+                     });
+    tagged.insert(tagged.end(), untagged.begin(), untagged.end());
+    return tagged;
+  }
+
+  // The largest cap of the tagged groups from order[from] on; one when none
+  // is left, so the untagged groups are screened only if no move gained.
+  static double RemainingCap(const std::map<std::string, GroupCost>& costs,
+                             const std::vector<std::string>& order,
+                             size_t from) {
+    double cap = 1.0;
+    for (size_t g = from; g < order.size(); ++g) {
+      const std::map<std::string, GroupCost>::const_iterator found =
+          costs.find(order[g]);
+      if (found != costs.end() && found->second.tagged) {
+        cap = std::max(cap, found->second.cap);
+      }
+    }
+    return cap;
   }
 
   // The move a group move of `which` (+1 up, -1 down) takes for one knob: a

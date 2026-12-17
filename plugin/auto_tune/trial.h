@@ -72,9 +72,34 @@ struct TrialResult {
   ProcessMemory process_before;
   ProcessMemory process_after;
   // The branch's compaction debt (DebtBytes) when it opened, before the
-  // change, and when the replay ended.
+  // change, and when the replay ended, both under the live database's
+  // options: after the replay the change is put back first, so a change of
+  // the level targets cannot redefine the debt. `debt_end_own_options` says
+  // the change could not be put back and the end was measured under it.
   uint64_t debt_start_bytes = 0;
   uint64_t debt_end_bytes = 0;
+  bool debt_end_own_options = false;
+  // What the cost signals read (MeasureCosts), from the trial's statistics.
+  struct Counters {
+    // Blocks reads and iterators read from files, and the time it took.
+    uint64_t block_reads = 0;
+    uint64_t block_read_micros = 0;
+    uint64_t data_block_hits = 0;
+    uint64_t index_filter_misses = 0;
+    uint64_t bloom_useful = 0;
+    uint64_t bloom_positive = 0;
+    uint64_t bloom_true_positive = 0;
+    // Gets answered by the memtables, and by a file.
+    uint64_t memtable_hits = 0;
+    uint64_t file_hits = 0;
+    uint64_t compaction_micros = 0;
+    uint64_t compaction_cpu_micros = 0;
+    uint64_t flush_micros = 0;
+    // Time RocksDB held a write stall condition, by what caused it: too many
+    // L0 files or pending compaction bytes, or full memtables.
+    uint64_t l0_stall_nanos = 0;
+    uint64_t memtable_stall_nanos = 0;
+  } counters;
   // Write stall conditions RocksDB entered during the trial, by cause.
   uint64_t memtable_stalls = 0;
   uint64_t l0_stalls = 0;

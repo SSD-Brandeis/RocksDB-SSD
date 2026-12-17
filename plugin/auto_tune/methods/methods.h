@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -17,6 +18,8 @@ namespace ROCKSDB_NAMESPACE {
 class Random64;
 
 namespace auto_tune {
+
+class JsonWriter;
 
 // What a tuning optimizes, and what a winner must not break.
 struct Objective {
@@ -50,6 +53,89 @@ struct Objective {
 // not replay; a capped trial counts with the rate it reached.
 double Response(const Objective& objective, const TrialResult& trial);
 
+// Time of the baseline trial that some knob group could remove, by kind.
+enum class Cost : uint8_t {
+  // Data blocks point reads touched in files that do not hold the key.
+  kWastedProbes,
+  // Block reads a block cache, or a row cache, `CacheGain::grown` times its
+  // size would serve.
+  kBlockRereads,
+  kRowRereads,
+  // Block reads of iterators.
+  kScanReads,
+  // Searching and decoding blocks: read time outside block reads.
+  kReadCpu,
+  // Index and filter blocks read because the block cache missed them.
+  kMetadataMisses,
+  // Write stalls by cause: L0 files or pending compaction bytes, memtables.
+  kL0Stalls,
+  kMemtableStalls,
+  // Write time outside stalls.
+  kWrites,
+};
+constexpr size_t kCosts = 9;
+const char* CostName(Cost cost);
+
+// What a larger cache would serve, estimated by replaying the keys of the
+// window's point reads through LRU caches. A key stands for its own block,
+// as it does when the hot keys are spread over the key space; with locality
+// the block cache gain is underestimated.
+struct CacheGain {
+  // How many times larger the caches are taken to grow.
+  double grown = 4.0;
+  // The share of the current block cache's misses that a block cache, and
+  // a row cache, `grown` times the current size would serve. Zero for a row
+  // cache that is not open: it cannot be opened live.
+  double block = 0.0;
+  double row = 0.0;
+};
+
+// `keys` in the order the window read them; `block_slots` the blocks the
+// block cache holds, `row_slots` the entries the row cache holds (zero:
+// none).
+CacheGain MeasureCacheGain(const std::vector<std::string>& keys,
+                           uint64_t block_slots, uint64_t row_slots,
+                           double grown);
+
+struct Costs {
+  std::array<double, kCosts> nanos{};
+  // The baseline trial's replay time.
+  double whole = 0.0;
+  // Shares of the replay the compaction and flush slots were busy, and the
+  // CPU share of compaction time.
+  double compaction_busy = 0.0;
+  double flush_busy = 0.0;
+  double compaction_cpu = 0.0;
+
+  double share(Cost cost) const {
+    return whole > 0.0 ? nanos[static_cast<size_t>(cost)] / whole : 0.0;
+  }
+};
+
+Costs MeasureCosts(const TrialResult& baseline, const CacheGain& gain,
+                   int compaction_slots, int flush_slots);
+
+// A group's bound from the costs it can act on (the knob tree's groups are
+// tagged in costs.cc).
+struct GroupCost {
+  bool tagged = false;
+  // The share of the baseline's time in the costs it can act on, and
+  // Amdahl's bound on its speed-up, 1 / (1 - share).
+  double share = 0.0;
+  double cap = 1.0;
+  // Its largest single cost, stall costs weighted by how much of the
+  // resource behind them the group acts on: the order of screening.
+  double rank = 0.0;
+};
+
+// By group (ScreeningGroup) of `space`.
+std::map<std::string, GroupCost> GroupCosts(const Space& space,
+                                            const Costs& costs);
+
+void WriteCostsJson(const CacheGain& gain, const Costs& costs,
+                    const std::map<std::string, GroupCost>& groups,
+                    JsonWriter* json);
+
 struct MethodContext {
   // The candidate knobs, as dimensions.
   const Space* space = nullptr;
@@ -70,6 +156,12 @@ struct MethodContext {
   // GroupRelevance of the space; group_screening screens the groups in its
   // order when it is set, else in a random order.
   const std::map<std::string, double>* relevance = nullptr;
+  // GroupCosts of the space. When set, group_screening screens the tagged
+  // groups by rank, skips those whose cap is below 1 + min_improvement and
+  // screens the untagged ones last; it stops once the best move's gain
+  // reaches the cap of every tagged group left, and before the untagged ones
+  // once any move gained.
+  const std::map<std::string, GroupCost>* costs = nullptr;
 };
 
 // Runs a method's trials and stops it at its budget.

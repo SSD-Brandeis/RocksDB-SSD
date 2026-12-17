@@ -52,6 +52,7 @@ using test_util::kDelayedWriteRate;
 using test_util::kFilterPolicy;
 using test_util::kHugePageSize;
 using test_util::kL0Trigger;
+using test_util::kMaxBytesForLevelBase;
 using test_util::kOffpeak;
 using test_util::kPrefixExtractor;
 using test_util::kPrefixLength;
@@ -721,10 +722,44 @@ TEST_F(TrialTest, AStalledTrialStopsAtTheCap) {
   ASSERT_OK(s);
   EXPECT_EQ(result->outcome, TrialResult::Outcome::kCapped) << result->error;
   EXPECT_GT(result->stall_micros, 0u);
+  EXPECT_GT(result->counters.memtable_stall_nanos, 0u);
+  EXPECT_EQ(result->counters.l0_stall_nanos, 0u);
   EXPECT_LT(result->replay.nanos,
             static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(held)
                     .count()));
+}
+
+TEST_F(TrialTest, TrialsCountWhatTheirReadsTouchedAndMeasureDebtAsLive) {
+  std::unique_ptr<TrialRunner> trials;
+  ASSERT_OK(NewSnapshotTrialRunner(MakeSetup(3), &trials));
+  const TrialResult* baseline = nullptr;
+  ASSERT_OK(trials->Run(Settings(), &baseline));
+  ASSERT_EQ(baseline->outcome, TrialResult::Outcome::kMeasured)
+      << baseline->error;
+  const TrialResult::Counters& c = baseline->counters;
+  EXPECT_GT(c.block_reads, 0u);
+  EXPECT_GT(c.block_read_micros, 0u);
+  // The missing keys are filtered, the window's new keys are in the
+  // memtable, the old ones in files.
+  EXPECT_GT(c.bloom_useful, 0u);
+  EXPECT_GT(c.memtable_hits, 0u);
+  EXPECT_GT(c.file_hits, 0u);
+  EXPECT_EQ(c.l0_stall_nanos + c.memtable_stall_nanos, 0u);
+  EXPECT_FALSE(baseline->debt_end_own_options);
+
+  const TrialResult* raised = nullptr;
+  ASSERT_OK(trials->Run(Settings{{kMaxBytesForLevelBase, "1073741824"},
+                                 {kWriteBufferSize, "8388608"}},
+                        &raised));
+  ASSERT_EQ(raised->outcome, TrialResult::Outcome::kMeasured) << raised->error;
+  EXPECT_FALSE(raised->debt_end_own_options);
+  JsonWriter json;
+  raised->WriteJson(&json);
+  EXPECT_NE(json.str().find("\"counters\":{\"block_reads\":"),
+            std::string::npos)
+      << json.str();
+  EXPECT_EQ(json.str().find("debt_end_own_options"), std::string::npos);
 }
 
 TEST_F(TrialTest, CallbacksRunForEveryTrial) {
@@ -980,6 +1015,53 @@ TEST_F(ChainTest, TunesAWindowFromShiftToReport) {
   EXPECT_TRUE(
       Env::Default()->FileExists(dbname_ + "/auto_tune/snapshot-1.trials")
           .IsNotFound());
+}
+
+// The ids in the JSON array that follows `key` in `report`.
+std::vector<uint64_t> IdsAfter(const std::string& report,
+                               const std::string& key) {
+  std::vector<uint64_t> ids;
+  const size_t at = report.find("\"" + key + "\":[");
+  if (at == std::string::npos) {
+    return ids;
+  }
+  size_t next = at + key.size() + 4;
+  while (next < report.size() && report[next] != ']') {
+    size_t used = 0;
+    ids.push_back(std::stoull(report.substr(next), &used));
+    next += used;
+    if (report[next] == ',') {
+      ++next;
+    }
+  }
+  return ids;
+}
+
+TEST_F(ChainTest, CostsOrderTheGroupsAndOnlyRepeatsConfirm) {
+  tuning_.selector = "group_screening";
+  tuning_.group_order = "costs";
+  tuning_.trial_budget = 6;
+  tuning_.min_improvement = 0.0;
+  tuning_.stall_slack = 1.0;
+  ASSERT_OK(AutoTuneDB::Open(options_, tuning_, dbname_, &db_));
+  TuneOneWindow();
+  const std::string report = events_->Last("tuning_finished");
+  ASSERT_NE(report, "") << events_->Last("tuning_failed");
+  EXPECT_NE(report.find("\"costs\":{\"cache_gain\":{\"grown\":4"),
+            std::string::npos)
+      << report;
+  EXPECT_NE(report.find("\"filters\":{\"tagged\":true"), std::string::npos);
+  if (report.find("\"confirm\":{") != std::string::npos) {
+    const std::vector<uint64_t> winner = IdsAfter(report, "winner_trials");
+    const std::vector<uint64_t> baseline = IdsAfter(report, "baseline_trials");
+    EXPECT_EQ(winner.size(),
+              static_cast<size_t>(tuning_.confirm_trials - 1));
+    EXPECT_EQ(baseline.size(),
+              static_cast<size_t>(tuning_.confirm_trials - 1));
+    for (uint64_t id : baseline) {
+      EXPECT_NE(id, 0u);
+    }
+  }
 }
 
 TEST_F(ChainTest, TheTunerSearchesTheTopKnobsOfARanking) {

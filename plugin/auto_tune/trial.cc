@@ -1,6 +1,7 @@
 #include "plugin/auto_tune/trial.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -17,6 +18,7 @@
 #include "rocksdb/cache.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/rate_limiter.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/table.h"
@@ -49,6 +51,156 @@ uint64_t StallCount(const std::map<std::string, std::string>& stats,
     }
   }
   return total;
+}
+
+// Stall conditions entered so far: [0] by L0 files or pending compaction
+// bytes, [1] by memtables.
+std::array<uint64_t, 2> StallsByCause(DB* db) {
+  std::map<std::string, std::string> stats;
+  if (!db->GetMapProperty(DB::Properties::kCFWriteStallStats, &stats)) {
+    return {0, 0};
+  }
+  return {StallCount(stats, WriteStallCause::kL0FileCountLimit) +
+              StallCount(stats, WriteStallCause::kPendingCompactionBytes),
+          StallCount(stats, WriteStallCause::kMemtableLimit)};
+}
+
+// Times the stall conditions of a trial's database by cause. RocksDB tells a
+// listener only that the condition changed; the cause is the one whose count
+// in its write stall stats went up with the change.
+class StallClock : public EventListener {
+ public:
+  const char* Name() const override { return "AutoTuneStallClock"; }
+
+  void Watch(DB* db) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    db_ = db;
+    counts_ = StallsByCause(db);
+    uint64_t stopped = 0;
+    uint64_t delayed = 0;
+    const bool stalled =
+        (db->GetIntProperty(DB::Properties::kIsWriteStopped, &stopped) &&
+         stopped > 0) ||
+        (db->GetIntProperty(DB::Properties::kActualDelayedWriteRate,
+                            &delayed) &&
+         delayed > 0 && counts_[0] + counts_[1] > 0);
+    if (stalled) {
+      memtable_ = counts_[1] > 0 && counts_[0] == 0;
+      Open(Clock::now());
+    }
+  }
+
+  void OnStallConditionsChanged(const WriteStallInfo& info) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_ == nullptr) {
+      return;
+    }
+    const Clock::time_point now = Clock::now();
+    Close(now);
+    if (info.condition.cur == WriteStallCondition::kNormal) {
+      return;
+    }
+    const std::array<uint64_t, 2> counts = StallsByCause(db_);
+    if (counts[1] > counts_[1]) {
+      memtable_ = true;
+    } else if (counts[0] > counts_[0]) {
+      memtable_ = false;
+    }
+    counts_ = counts;
+    Open(now);
+  }
+
+  void Finish(TrialResult::Counters* counters) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Close(Clock::now());
+    db_ = nullptr;
+    counters->l0_stall_nanos = l0_nanos_;
+    counters->memtable_stall_nanos = memtable_nanos_;
+  }
+
+ private:
+  void Open(Clock::time_point now) {
+    open_ = true;
+    since_ = now;
+  }
+
+  void Close(Clock::time_point now) {
+    if (!open_) {
+      return;
+    }
+    open_ = false;
+    const uint64_t nanos = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - since_)
+            .count());
+    (memtable_ ? memtable_nanos_ : l0_nanos_) += nanos;
+  }
+
+  std::mutex mutex_;
+  DB* db_ = nullptr;
+  std::array<uint64_t, 2> counts_{};
+  Clock::time_point since_;
+  bool open_ = false;
+  bool memtable_ = false;
+  uint64_t l0_nanos_ = 0;
+  uint64_t memtable_nanos_ = 0;
+};
+
+uint64_t HistogramCount(Statistics* statistics, uint32_t type) {
+  HistogramData data;
+  statistics->histogramData(type, &data);
+  return data.count;
+}
+
+uint64_t HistogramSum(Statistics* statistics, uint32_t type) {
+  HistogramData data;
+  statistics->histogramData(type, &data);
+  return data.sum;
+}
+
+void ReadCounters(Statistics* statistics, TrialResult::Counters* counters) {
+  counters->block_reads = HistogramCount(statistics, READ_BLOCK_GET_MICROS);
+  counters->block_read_micros = HistogramSum(statistics, READ_BLOCK_GET_MICROS);
+  counters->data_block_hits = statistics->getTickerCount(BLOCK_CACHE_DATA_HIT);
+  counters->index_filter_misses =
+      statistics->getTickerCount(BLOCK_CACHE_INDEX_MISS) +
+      statistics->getTickerCount(BLOCK_CACHE_FILTER_MISS);
+  counters->bloom_useful = statistics->getTickerCount(BLOOM_FILTER_USEFUL);
+  counters->bloom_positive =
+      statistics->getTickerCount(BLOOM_FILTER_FULL_POSITIVE);
+  counters->bloom_true_positive =
+      statistics->getTickerCount(BLOOM_FILTER_FULL_TRUE_POSITIVE);
+  counters->memtable_hits = statistics->getTickerCount(MEMTABLE_HIT);
+  counters->file_hits = statistics->getTickerCount(GET_HIT_L0) +
+                        statistics->getTickerCount(GET_HIT_L1) +
+                        statistics->getTickerCount(GET_HIT_L2_AND_UP);
+  counters->compaction_micros = HistogramSum(statistics, COMPACTION_TIME);
+  counters->compaction_cpu_micros =
+      HistogramSum(statistics, COMPACTION_CPU_TIME);
+  counters->flush_micros = HistogramSum(statistics, FLUSH_TIME);
+}
+
+// Sets the knobs of `change` on `db` back to their values in `current`.
+// False when one cannot be put back.
+bool PutBack(DB* db, const Settings& current, const Settings& change) {
+  Settings now = current;
+  Settings back;
+  for (const std::pair<const std::string, std::string>& entry : change) {
+    now[entry.first] = entry.second;
+    const Settings::const_iterator found = current.find(entry.first);
+    if (found != current.end()) {
+      back[entry.first] = found->second;
+    }
+  }
+  if (back.empty()) {
+    return true;
+  }
+  Change undo;
+  ApplyResult result;
+  Status s = RenderChange(now, back, &undo);
+  if (s.ok()) {
+    s = ApplyChange(db, db->DefaultColumnFamily(), back, undo, &result);
+  }
+  return s.ok() && result.AllHeld();
 }
 
 void CountStalls(DB* db, TrialResult* trial) {
@@ -337,6 +489,9 @@ class SnapshotTrialRunner : public TrialRunner {
     if (s.ok()) {
       s = BranchSnapshot(fs, setup_.snapshot, setup_.dir);
     }
+    const std::shared_ptr<StallClock> stall_clock =
+        std::make_shared<StallClock>();
+    options.listeners.push_back(stall_clock);
     std::unique_ptr<DB> db;
     if (s.ok()) {
       s = DB::Open(options, setup_.dir, &db);
@@ -367,6 +522,7 @@ class SnapshotTrialRunner : public TrialRunner {
     }
     Statistics* statistics = options.statistics.get();
     statistics->Reset().PermitUncheckedError();
+    stall_clock->Watch(db.get());
     const Clock::time_point stuck =
         cap_nanos_ > 0
             ? Clock::now() + std::chrono::nanoseconds(cap_nanos_) + kStuckGrace
@@ -388,6 +544,9 @@ class SnapshotTrialRunner : public TrialRunner {
     trial->compaction_write_bytes =
         statistics->getTickerCount(COMPACT_WRITE_BYTES);
     trial->flush_write_bytes = statistics->getTickerCount(FLUSH_WRITE_BYTES);
+    stall_clock->Finish(&trial->counters);
+    ReadCounters(statistics, &trial->counters);
+    trial->debt_end_own_options = !PutBack(db.get(), current_, trial->change);
     trial->debt_end_bytes =
         DebtBytes(db.get(), options.level0_file_num_compaction_trigger);
     CountStalls(db.get(), trial);
@@ -495,6 +654,40 @@ void TrialResult::WriteJson(JsonWriter* json) const {
     json->Key("flush_write_bytes").Uint(flush_write_bytes);
     json->Key("debt_start_bytes").Uint(debt_start_bytes);
     json->Key("debt_end_bytes").Uint(debt_end_bytes);
+    if (debt_end_own_options) {
+      json->Key("debt_end_own_options").Bool(true);
+    }
+    json->Key("counters")
+        .BeginObject()
+        .Key("block_reads")
+        .Uint(counters.block_reads)
+        .Key("block_read_micros")
+        .Uint(counters.block_read_micros)
+        .Key("data_block_hits")
+        .Uint(counters.data_block_hits)
+        .Key("index_filter_misses")
+        .Uint(counters.index_filter_misses)
+        .Key("bloom_useful")
+        .Uint(counters.bloom_useful)
+        .Key("bloom_positive")
+        .Uint(counters.bloom_positive)
+        .Key("bloom_true_positive")
+        .Uint(counters.bloom_true_positive)
+        .Key("memtable_hits")
+        .Uint(counters.memtable_hits)
+        .Key("file_hits")
+        .Uint(counters.file_hits)
+        .Key("compaction_micros")
+        .Uint(counters.compaction_micros)
+        .Key("compaction_cpu_micros")
+        .Uint(counters.compaction_cpu_micros)
+        .Key("flush_micros")
+        .Uint(counters.flush_micros)
+        .Key("l0_stall_nanos")
+        .Uint(counters.l0_stall_nanos)
+        .Key("memtable_stall_nanos")
+        .Uint(counters.memtable_stall_nanos)
+        .EndObject();
     json->Key("stalls")
         .BeginObject()
         .Key("memtable")
