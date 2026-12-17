@@ -113,7 +113,7 @@ std::string Key(int i) {
 }
 
 // Sanitizers bring their own allocators (ASAN also keeps freed memory in
-// quarantine), so HeapBytes says nothing under them.
+// quarantine), so the heap readings say nothing under them.
 bool HeapReadable() {
 #if defined(__SANITIZE_THREAD__)
   return false;
@@ -607,12 +607,13 @@ TEST_F(TrialTest, TrialsStopOnceOneKeepsMemory) {
   ASSERT_OK(trials->Run(Settings(), &baseline));
   EXPECT_EQ(baseline->outcome, TrialResult::Outcome::kMeasured)
       << baseline->error;
-  EXPECT_GT(baseline->process_after_bytes,
-            baseline->process_before_bytes + setup.kept_limit);
+  const ProcessMemory& before = baseline->process_before;
+  const ProcessMemory& after = baseline->process_after;
+  EXPECT_GT(after.resident_bytes, before.resident_bytes + setup.kept_limit);
   if (HeapReadable()) {
-    EXPECT_GE(baseline->heap_after_bytes,
-              baseline->heap_before_bytes + kept.size());
+    EXPECT_GE(after.heap_bytes, before.heap_bytes + kept.size());
   }
+  EXPECT_GT(after.threads, 0u);
   EXPECT_EQ(trials->remaining(), 0u);
   const TrialResult* next = nullptr;
   const Status s = trials->Run({{kBloomBits, "12"}}, &next);
@@ -621,8 +622,10 @@ TEST_F(TrialTest, TrialsStopOnceOneKeepsMemory) {
   EXPECT_EQ(next, nullptr);
   JsonWriter json;
   baseline->WriteJson(&json);
-  EXPECT_NE(json.str().find("\"process\":{\"before_bytes\""),
+  EXPECT_NE(json.str().find("\"process\":{\"before\":{\"resident_bytes\""),
             std::string::npos);
+  EXPECT_NE(json.str().find("\"heap_free_bytes\""), std::string::npos);
+  EXPECT_NE(json.str().find("\"threads\""), std::string::npos);
 }
 
 TEST_F(TrialTest, AWriteHeavyTrialGivesBackItsHeap) {
@@ -665,15 +668,19 @@ TEST_F(TrialTest, AWriteHeavyTrialGivesBackItsHeap) {
     ASSERT_TRUE(trial->measured()) << OutcomeName(trial->outcome) << " "
                                    << trial->error << " " << issues;
     EXPECT_GT(trial->flush_write_bytes, 0u);
-    const int64_t kept = static_cast<int64_t>(trial->heap_after_bytes) -
-                         static_cast<int64_t>(trial->heap_before_bytes);
+    const ProcessMemory& before = trial->process_before;
+    const ProcessMemory& after = trial->process_after;
+    const int64_t kept = static_cast<int64_t>(after.heap_bytes) -
+                         static_cast<int64_t>(before.heap_bytes);
     fprintf(stderr,
             "trial %d: heap before %" PRIu64 " after %" PRIu64
-            " resident before %" PRIu64 " after %" PRIu64 " peak %" PRIu64
-            "\n",
-            static_cast<int>(trial->id), trial->heap_before_bytes,
-            trial->heap_after_bytes, trial->process_before_bytes,
-            trial->process_after_bytes, trial->peak_resident_bytes);
+            " free after %" PRIu64 " resident before %" PRIu64
+            " after %" PRIu64 " peak %" PRIu64 " threads %" PRIu64
+            " -> %" PRIu64 "\n",
+            static_cast<int>(trial->id), before.heap_bytes, after.heap_bytes,
+            after.heap_free_bytes, before.resident_bytes,
+            after.resident_bytes, trial->peak_resident_bytes, before.threads,
+            after.threads);
     if (HeapReadable()) {
       EXPECT_LT(kept, int64_t{16} << 20);
     }

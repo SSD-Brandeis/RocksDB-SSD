@@ -1011,6 +1011,13 @@ TEST_F(KnobValidateTest, MemoryBudgetCountsMemtablesAndCaches) {
   EXPECT_NEAR(static_cast<double>(MemoryBudget(large_blocks)),
               static_cast<double>(base - memtables) + 1024.0 * kMB, 2.0);
   EXPECT_EQ(MemoryBudget(Settings{}), 0u);
+  Settings mempurge = one;
+  mempurge["AdvancedColumnFamilyOptions.experimental_mempurge_threshold"] =
+      "4";
+  EXPECT_NEAR(static_cast<double>(MemoryBudget(mempurge)),
+              static_cast<double>(MemoryBudget(one)) + 256.0 * kMB +
+                  0.6 * 32 * kMB,
+              2.0);
 
   const std::string opts = "ColumnFamilyOptions.compression_opts.";
   Settings dictionary = one;

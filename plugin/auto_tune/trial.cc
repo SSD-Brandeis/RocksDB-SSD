@@ -279,22 +279,21 @@ class SnapshotTrialRunner : public TrialRunner {
     if (setup_.on_start) {
       setup_.on_start(*trial);
     }
-    trial->process_before_bytes = ResidentBytes();
-    trial->heap_before_bytes = HeapBytes();
+    trial->process_before = ReadProcessMemory();
     if (results_.empty()) {
-      start_bytes_ = trial->process_before_bytes;
+      start_bytes_ = trial->process_before.resident_bytes;
     }
     s = Trial(rendered, trial.get());
-    trial->process_after_bytes = ResidentBytes();
-    trial->heap_after_bytes = HeapBytes();
+    ReleaseFreeMemory();
+    trial->process_after = ReadProcessMemory();
     if (!s.ok()) {
       return s;
     }
+    const uint64_t after = trial->process_after.resident_bytes;
     if (setup_.kept_limit > 0 && start_bytes_ > 0 &&
-        trial->process_after_bytes > start_bytes_ + setup_.kept_limit) {
+        after > start_bytes_ + setup_.kept_limit) {
       kept_ = "trials stopped: after trial " + std::to_string(trial->id) +
-              " the process held " +
-              std::to_string(trial->process_after_bytes - start_bytes_) +
+              " the process held " + std::to_string(after - start_bytes_) +
               " bytes more than before the first";
     }
     if (trial->outcome == TrialResult::Outcome::kCancelled) {
@@ -418,7 +417,6 @@ class SnapshotTrialRunner : public TrialRunner {
       db.reset();
     }
     DeleteTree(setup_.fs.get(), setup_.dir).PermitUncheckedError();
-    ReleaseFreeMemory();
   }
 
   const TrialSetup setup_;
@@ -431,6 +429,23 @@ class SnapshotTrialRunner : public TrialRunner {
   // Why no more trials run, once one left memory behind.
   std::string kept_;
 };
+
+void WriteProcessMemory(const ProcessMemory& memory, JsonWriter* json) {
+  json->BeginObject()
+      .Key("resident_bytes")
+      .Uint(memory.resident_bytes)
+      .Key("anonymous_bytes")
+      .Uint(memory.anonymous_bytes)
+      .Key("file_bytes")
+      .Uint(memory.file_bytes)
+      .Key("heap_bytes")
+      .Uint(memory.heap_bytes)
+      .Key("heap_free_bytes")
+      .Uint(memory.heap_free_bytes)
+      .Key("threads")
+      .Uint(memory.threads)
+      .EndObject();
+}
 
 }  // namespace
 
@@ -495,18 +510,13 @@ void TrialResult::WriteJson(JsonWriter* json) const {
     json->Key("resident_bytes").Uint(resident_bytes);
     json->Key("peak_resident_bytes").Uint(peak_resident_bytes);
   }
-  if (process_after_bytes > 0) {
-    json->Key("process")
-        .BeginObject()
-        .Key("before_bytes")
-        .Uint(process_before_bytes)
-        .Key("after_bytes")
-        .Uint(process_after_bytes)
-        .Key("heap_before_bytes")
-        .Uint(heap_before_bytes)
-        .Key("heap_after_bytes")
-        .Uint(heap_after_bytes)
-        .EndObject();
+  if (process_after.resident_bytes > 0) {
+    json->Key("process").BeginObject();
+    json->Key("before");
+    WriteProcessMemory(process_before, json);
+    json->Key("after");
+    WriteProcessMemory(process_after, json);
+    json->EndObject();
   }
   json->EndObject();
 }

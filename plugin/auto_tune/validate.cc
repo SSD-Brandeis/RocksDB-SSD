@@ -258,8 +258,15 @@ double MemtableBytes(RuleEnv& env) {
   return std::max(size + 0.6 * block, block);
 }
 
+// A flush that mempurges writes into one more memtable while the ones it
+// purges are still held (db/flush_job.cc:505).
+double MemtableCount(RuleEnv& env) {
+  return env.Number(Acf("max_write_buffer_number")) +
+         (env.Number(Acf("experimental_mempurge_threshold")) > 0 ? 1 : 0);
+}
+
 double MemoryUse(RuleEnv& env) {
-  return MemtableBytes(env) * env.Number(Acf("max_write_buffer_number")) +
+  return MemtableBytes(env) * MemtableCount(env) +
          BlockCacheBytes(env) + RowCacheBytes(env) +
          DictionaryBufferBytes(env);
 }
@@ -623,10 +630,11 @@ std::vector<Rule>* BuildRules() {
        Provenance::kHardware,
        "",
        "max(write_buffer_size + 0.6 arena block, arena block) * "
-       "max_write_buffer_number + block cache + row cache + dictionary "
-       "buffers <= 0.8 of the machine's memory",
+       "(max_write_buffer_number + 1 with mempurge) + block cache + row cache "
+       "+ dictionary buffers <= 0.8 of the machine's memory",
        {Cf("write_buffer_size"), Acf("arena_block_size"),
         Acf("max_write_buffer_number"),
+        Acf("experimental_mempurge_threshold"),
         Bbt("block_cache"), Db("row_cache"), Cf("compression"),
         Acf("compression_per_level"), Cf("bottommost_compression"),
         Cf("bottommost_compression_opts.enabled"),

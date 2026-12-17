@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "plugin/auto_tune/change.h"
+#include "plugin/auto_tune/memory.h"
 #include "plugin/auto_tune/replay.h"
 #include "plugin/auto_tune/settings.h"
 #include "plugin/auto_tune/validate.h"
@@ -65,13 +66,11 @@ struct TrialResult {
   // during it (zero where unknown).
   uint64_t resident_bytes = 0;
   uint64_t peak_resident_bytes = 0;
-  // The process's resident memory and allocator bytes in use (HeapBytes)
-  // before the branch opened and after its database closed and free memory
-  // was returned (zero where unknown).
-  uint64_t process_before_bytes = 0;
-  uint64_t process_after_bytes = 0;
-  uint64_t heap_before_bytes = 0;
-  uint64_t heap_after_bytes = 0;
+  // The process's memory before the branch opened and after its database,
+  // caches and options were released and free memory was returned
+  // (ReleaseFreeMemory).
+  ProcessMemory process_before;
+  ProcessMemory process_after;
   // The branch's compaction debt (DebtBytes) when it opened, before the
   // change, and when the replay ended.
   uint64_t debt_start_bytes = 0;
