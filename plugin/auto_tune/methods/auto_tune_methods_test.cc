@@ -530,7 +530,7 @@ TEST(CostsTest, AGhostCacheTellsWhatALargerCacheWouldServe) {
 TEST(CostsTest, TheBaselineSplitsIntoCostsGroupsCanActOn) {
   CacheGain gain;
   gain.block = 0.5;
-  const Costs costs = MeasureCosts(CostBaseline(), gain, 2, 1);
+  const Costs costs = MeasureCosts(CostBaseline(), gain, 0.0, 2, 1);
   EXPECT_NEAR(costs.whole, 1e9, 1.0);
   // 800 wasted probes, each a quarter of a 200 us read plus 100 us of CPU.
   EXPECT_NEAR(costs.share(Cost::kWastedProbes), 0.12, 1e-9);
@@ -571,8 +571,28 @@ TEST(CostsTest, TheBaselineSplitsIntoCostsGroupsCanActOn) {
             std::string::npos)
       << json.str();
 
+  EXPECT_NEAR(costs.share(Cost::kDebt), 0.0, 1e-9);
+  EXPECT_EQ(groups["compaction-triggers"].primary, Cost::kL0Stalls);
+
+  // Repaying the debt the baseline added would take another second: the
+  // score counts two, and the groups that act on debt rank first.
+  const Costs indebted = MeasureCosts(CostBaseline(), gain, 1e9, 2, 1);
+  EXPECT_NEAR(indebted.whole, 2e9, 1.0);
+  EXPECT_NEAR(indebted.share(Cost::kDebt), 0.5, 1e-9);
+  EXPECT_NEAR(indebted.share(Cost::kReadCpu), 0.2, 1e-9);
+  EXPECT_NEAR(indebted.compaction_busy, 0.25, 1e-9);
+  groups = GroupCosts(CostSpace(), indebted);
+  EXPECT_NEAR(groups["compaction-triggers"].rank, 0.5, 1e-9);
+  EXPECT_EQ(groups["compaction-triggers"].primary, Cost::kDebt);
+  EXPECT_NEAR(groups["compaction-threads"].rank, 0.5, 1e-9);
+  EXPECT_NEAR(groups["compaction-threads"].share, 0.6, 1e-9);
+  EXPECT_NEAR(groups["filters"].rank, 0.06, 1e-9);
+  EXPECT_EQ(groups["filters"].primary, Cost::kWastedProbes);
+  // A baseline that repaid debt adds none.
+  EXPECT_EQ(MeasureCosts(CostBaseline(), gain, -1e9, 2, 1).whole, 1e9);
+
   // Without a replay there is nothing to split.
-  const Costs none = MeasureCosts(TrialResult(), gain, 2, 1);
+  const Costs none = MeasureCosts(TrialResult(), gain, 0.0, 2, 1);
   EXPECT_EQ(none.whole, 0.0);
   groups = GroupCosts(CostSpace(), none);
   EXPECT_FALSE(groups["filters"].tagged);
@@ -584,7 +604,8 @@ TEST(SelectorTest, GroupScreeningFollowsTheCosts) {
   gain.block = 0.5;
   const Space space = CostSpace();
   const std::map<std::string, GroupCost> costs =
-      GroupCosts(space, MeasureCosts(CostBaseline(), gain, 2, 1));
+      GroupCosts(space, MeasureCosts(CostBaseline(), gain, 0.0, 2, 1));
+  const std::map<std::string, GroupCost>* costs_in_use = &costs;
   const std::function<std::vector<Settings>(
       const std::function<double(const Settings&)>&)>
       screen = [&](const std::function<double(const Settings&)>& surface) {
@@ -592,7 +613,7 @@ TEST(SelectorTest, GroupScreeningFollowsTheCosts) {
         SCOPED_TRACE("seed=" + std::to_string(seed));
         SurfaceRunner trials(Defaults(), 20, surface, 0.0, seed);
         Harness harness(space, &trials, 19, seed);
-        harness.context.costs = &costs;
+        harness.context.costs = costs_in_use;
         std::unique_ptr<KnobSelector> selector;
         EXPECT_OK(NewKnobSelector("group_screening", &selector));
         std::vector<RankedKnob> ranked;
@@ -618,6 +639,32 @@ TEST(SelectorTest, GroupScreeningFollowsTheCosts) {
         << "trial " << i << " should move " << expected[i / 2];
     EXPECT_EQ(screened[i].count(kWriteBufferSize), 0u);
   }
+
+  // Debt (0.375 of the time) ranks the trigger and thread groups first; once
+  // one fails, debt counts half and the block format (read CPU, 0.25) comes
+  // before the second.
+  const std::map<std::string, GroupCost> indebted =
+      GroupCosts(space, MeasureCosts(CostBaseline(), gain, 6e8, 2, 1));
+  costs_in_use = &indebted;
+  screened = screen([](const Settings&) { return 1e5; });
+  ASSERT_EQ(screened.size(), 8u);
+  const std::set<std::string> debt = {kL0Trigger, kBackgroundJobs};
+  const std::function<std::string(const Settings&)> moved =
+      [&](const Settings& change) {
+        for (const std::string& knob :
+             {kL0Trigger, kBackgroundJobs, kBlockSize, kBloomBits}) {
+          if (change.count(knob) > 0) {
+            return knob;
+          }
+        }
+        return std::string();
+      };
+  EXPECT_EQ(debt.count(moved(screened[0])), 1u);
+  EXPECT_EQ(moved(screened[2]), kBlockSize);
+  EXPECT_EQ(debt.count(moved(screened[4])), 1u);
+  EXPECT_NE(moved(screened[4]), moved(screened[0]));
+  EXPECT_EQ(moved(screened[6]), kBloomBits);
+  costs_in_use = &costs;
 
   // Smaller blocks gain more than any group left could: screening stops.
   screened = screen([](const Settings& s) {

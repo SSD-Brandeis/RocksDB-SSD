@@ -109,10 +109,15 @@ class GroupScreening : public KnobSelector {
         };
 
     double best = 0.0;
+    std::map<Cost, int> failed;
+    const double enough = std::log1p(context.objective->min_improvement);
     for (size_t g = 0; s.ok() && g < order.size(); ++g) {
-      if (context.costs != nullptr && best > 0.0 &&
-          std::exp(best) >= RemainingCap(*context.costs, order, g)) {
-        break;
+      if (context.costs != nullptr) {
+        if (best > 0.0 &&
+            std::exp(best) >= RemainingCap(*context.costs, order, g)) {
+          break;
+        }
+        BringNext(*context.costs, failed, g, &order);
       }
       Effects& effects = groups[order[g]];
       s = move(members[order[g]], 1, &effects.up);
@@ -120,9 +125,18 @@ class GroupScreening : public KnobSelector {
         s = move(members[order[g]], -1, &effects.down);
       }
       effects.measured = s.ok();
+      double gain = -std::numeric_limits<double>::infinity();
       for (double effect : {effects.up, effects.down}) {
         if (!std::isnan(effect)) {
-          best = std::max(best, effect);
+          gain = std::max(gain, effect);
+        }
+      }
+      best = std::max(best, gain);
+      if (context.costs != nullptr && effects.measured && gain < enough) {
+        const std::map<std::string, GroupCost>::const_iterator found =
+            context.costs->find(order[g]);
+        if (found != context.costs->end() && found->second.tagged) {
+          ++failed[found->second.primary];
         }
       }
     }
@@ -222,6 +236,37 @@ class GroupScreening : public KnobSelector {
                      });
     tagged.insert(tagged.end(), untagged.begin(), untagged.end());
     return tagged;
+  }
+
+  // Moves to order[at] the tagged group from order[at] on with the highest
+  // rank, halved once for every group screened without a gain whose primary
+  // cost it shares; ties keep their order.
+  static void BringNext(const std::map<std::string, GroupCost>& costs,
+                        const std::map<Cost, int>& failed, size_t at,
+                        std::vector<std::string>* order) {
+    size_t pick = order->size();
+    double top = -1.0;
+    for (size_t g = at; g < order->size(); ++g) {
+      const std::map<std::string, GroupCost>::const_iterator found =
+          costs.find((*order)[g]);
+      if (found == costs.end() || !found->second.tagged) {
+        continue;
+      }
+      const std::map<Cost, int>::const_iterator times =
+          failed.find(found->second.primary);
+      const double rank =
+          std::ldexp(found->second.rank,
+                     times == failed.end() ? 0 : -times->second);
+      if (rank > top) {
+        top = rank;
+        pick = g;
+      }
+    }
+    if (pick < order->size() && pick > at) {
+      std::rotate(order->begin() + static_cast<std::ptrdiff_t>(at),
+                  order->begin() + static_cast<std::ptrdiff_t>(pick),
+                  order->begin() + static_cast<std::ptrdiff_t>(pick) + 1);
+    }
   }
 
   // The largest cap of the tagged groups from order[from] on; one when none

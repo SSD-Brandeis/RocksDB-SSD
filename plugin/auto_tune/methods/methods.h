@@ -72,8 +72,11 @@ enum class Cost : uint8_t {
   kMemtableStalls,
   // Write time outside stalls.
   kWrites,
+  // The time to repay the compaction debt the baseline trial added, as
+  // Objective::RepayNanos counts it.
+  kDebt,
 };
-constexpr size_t kCosts = 9;
+constexpr size_t kCosts = 10;
 const char* CostName(Cost cost);
 
 // What a larger cache would serve, estimated by replaying the keys of the
@@ -99,7 +102,8 @@ CacheGain MeasureCacheGain(const std::vector<std::string>& keys,
 
 struct Costs {
   std::array<double, kCosts> nanos{};
-  // The baseline trial's replay time.
+  // The baseline trial's replay time plus the time to repay the debt it
+  // added: the time its score counts.
   double whole = 0.0;
   // Shares of the replay the compaction and flush slots were busy, and the
   // CPU share of compaction time.
@@ -112,8 +116,10 @@ struct Costs {
   }
 };
 
+// `repay_nanos` is Objective::RepayNanos of the baseline; a baseline that
+// repaid debt adds no cost.
 Costs MeasureCosts(const TrialResult& baseline, const CacheGain& gain,
-                   int compaction_slots, int flush_slots);
+                   double repay_nanos, int compaction_slots, int flush_slots);
 
 // A group's bound from the costs it can act on (the knob tree's groups are
 // tagged in costs.cc).
@@ -123,9 +129,11 @@ struct GroupCost {
   // Amdahl's bound on its speed-up, 1 / (1 - share).
   double share = 0.0;
   double cap = 1.0;
-  // Its largest single cost, stall costs weighted by how much of the
-  // resource behind them the group acts on: the order of screening.
+  // Its largest single cost, stall and debt costs weighted by how much of
+  // the resource behind them the group acts on: the order of screening.
   double rank = 0.0;
+  // The cost its rank comes from.
+  Cost primary = Cost::kWrites;
 };
 
 // By group (ScreeningGroup) of `space`.
@@ -157,10 +165,12 @@ struct MethodContext {
   // order when it is set, else in a random order.
   const std::map<std::string, double>* relevance = nullptr;
   // GroupCosts of the space. When set, group_screening screens the tagged
-  // groups by rank, skips those whose cap is below 1 + min_improvement and
-  // screens the untagged ones last; it stops once the best move's gain
-  // reaches the cap of every tagged group left, and before the untagged ones
-  // once any move gained.
+  // groups by rank, halving the rank of the groups whose primary cost
+  // belongs to a group already screened without a gain of min_improvement;
+  // it skips those whose cap is below 1 + min_improvement and screens the
+  // untagged ones last. It stops once the best move's gain reaches the cap
+  // of every tagged group left, and before the untagged ones once any move
+  // gained.
   const std::map<std::string, GroupCost>* costs = nullptr;
 };
 

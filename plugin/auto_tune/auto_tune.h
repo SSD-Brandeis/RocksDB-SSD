@@ -101,10 +101,12 @@ struct AutoTuneOptions {
   // leaves), with every fourth group drawn at random; or "costs": the
   // baseline trial's time is split into costs (wasted probes, block and row
   // re-reads a cache four times larger would serve, scan reads, read CPU,
-  // index and filter misses, stalls by cause, writes), each group is bounded
-  // by the costs it can act on, the groups whose bound is below
-  // min_improvement are skipped, and screening stops once a move beats every
-  // bound left. The costs are in the tuning report.
+  // index and filter misses, stalls by cause, writes, and the time to repay
+  // the debt it added), each group is bounded by the costs it can act on, the
+  // groups whose bound is below min_improvement are skipped, a group screened
+  // without a gain halves the rank of the groups sharing its main cost, and
+  // screening stops once a move beats every bound left. The costs are in the
+  // tuning report.
   std::string group_order = "random";
 
   // Ranks the knobs for selector "callback".

@@ -28,14 +28,16 @@ const std::map<std::string, std::vector<Cost>>& Tags() {
       {"metadata-pinning", {C::kMetadataMisses}},
       {"partitioned-metadata", {C::kMetadataMisses}},
       {"readahead", {C::kScanReads}},
-      {"compaction-threads", {C::kL0Stalls, C::kMemtableStalls}},
-      {"compaction-triggers", {C::kL0Stalls, C::kWastedProbes}},
-      {"level-shape", {C::kWastedProbes, C::kL0Stalls}},
-      {"compaction-style", {C::kWastedProbes, C::kL0Stalls}},
-      {"universal", {C::kWastedProbes, C::kL0Stalls}},
-      {"compression", {C::kReadCpu, C::kL0Stalls, C::kMemtableStalls}},
+      {"compaction-threads", {C::kL0Stalls, C::kMemtableStalls, C::kDebt}},
+      {"compaction-triggers", {C::kL0Stalls, C::kWastedProbes, C::kDebt}},
+      {"level-shape", {C::kWastedProbes, C::kL0Stalls, C::kDebt}},
+      {"compaction-style", {C::kWastedProbes, C::kL0Stalls, C::kDebt}},
+      {"universal", {C::kWastedProbes, C::kL0Stalls, C::kDebt}},
+      {"background-write-io", {C::kDebt}},
+      {"compression",
+       {C::kReadCpu, C::kL0Stalls, C::kMemtableStalls, C::kDebt}},
       {"memtable-size", {C::kMemtableStalls}},
-      {"write-stalls", {C::kL0Stalls, C::kMemtableStalls}},
+      {"write-stalls", {C::kL0Stalls, C::kMemtableStalls, C::kDebt}},
       {"wal", {C::kWrites}},
       {"memtable-type", {C::kWrites}},
       {"in-place-updates", {C::kWrites}},
@@ -47,12 +49,18 @@ bool IsStall(Cost cost) {
   return cost == C::kL0Stalls || cost == C::kMemtableStalls;
 }
 
-// The part of a stall cost a group acts on: compaction threads the L0 stalls
-// by how busy the compaction slots were and the memtable stalls by how busy
-// the flush slots were; compression the compaction CPU share of both; the
-// memtable size the memtable stalls; every other group the L0 stalls.
+// The part of a stall or debt cost a group acts on. Stalls: compaction
+// threads the L0 stalls by how busy the compaction slots were and the
+// memtable stalls by how busy the flush slots were; compression the
+// compaction CPU share of both; the memtable size the memtable stalls; every
+// other group the L0 stalls. Debt: compression its compaction CPU share;
+// every other group all of it, since with debt pending compactions can fill
+// every slot, and the shape and trigger groups change how much there is.
 double Weighted(const std::string& group, Cost cost, const Costs& costs) {
   const double nanos = costs.nanos[static_cast<size_t>(cost)];
+  if (cost == C::kDebt) {
+    return group == "compression" ? nanos * costs.compaction_cpu : nanos;
+  }
   if (!IsStall(cost)) {
     return nanos;
   }
@@ -123,6 +131,8 @@ const char* CostName(Cost cost) {
       return "memtable_stalls";
     case C::kWrites:
       return "writes";
+    case C::kDebt:
+      return "debt";
   }
   return "unknown";
 }
@@ -148,14 +158,16 @@ CacheGain MeasureCacheGain(const std::vector<std::string>& keys,
 }
 
 Costs MeasureCosts(const TrialResult& baseline, const CacheGain& gain,
-                   int compaction_slots, int flush_slots) {
+                   double repay_nanos, int compaction_slots, int flush_slots) {
   Costs costs;
   const TrialResult::Counters& c = baseline.counters;
   const ReplayResult& replay = baseline.replay;
-  costs.whole = static_cast<double>(replay.nanos);
-  if (costs.whole <= 0.0) {
+  const double replayed = static_cast<double>(replay.nanos);
+  if (replayed <= 0.0) {
     return costs;
   }
+  const double repay = std::max(0.0, repay_nanos);
+  costs.whole = replayed + repay;
   const double get = static_cast<double>(replay.read_nanos);
   const double seek = static_cast<double>(replay.scan_nanos);
   const double write = static_cast<double>(replay.write_nanos);
@@ -196,13 +208,14 @@ Costs MeasureCosts(const TrialResult& baseline, const CacheGain& gain,
   set(C::kL0Stalls, stall * l0_share);
   set(C::kMemtableStalls, stall * (1.0 - l0_share));
   set(C::kWrites, write - stall);
+  set(C::kDebt, repay);
 
   const double compaction = static_cast<double>(c.compaction_micros) * 1e3;
   costs.compaction_busy = std::min(
-      1.0, compaction / (costs.whole * std::max(1, compaction_slots)));
+      1.0, compaction / (replayed * std::max(1, compaction_slots)));
   costs.flush_busy =
       std::min(1.0, static_cast<double>(c.flush_micros) * 1e3 /
-                        (costs.whole * std::max(1, flush_slots)));
+                        (replayed * std::max(1, flush_slots)));
   costs.compaction_cpu =
       compaction > 0.0
           ? std::min(1.0,
@@ -228,10 +241,14 @@ std::map<std::string, GroupCost> GroupCosts(const Space& space,
     }
     cost.tagged = true;
     double sum = 0.0;
-    double top = 0.0;
+    double top = -1.0;
     for (Cost tag : found->second) {
       sum += costs.nanos[static_cast<size_t>(tag)];
-      top = std::max(top, Weighted(group, tag, costs));
+      const double weighted = Weighted(group, tag, costs);
+      if (weighted > top) {
+        top = weighted;
+        cost.primary = tag;
+      }
     }
     cost.share = std::min(sum / costs.whole, 0.999);
     cost.cap = 1.0 / (1.0 - cost.share);
@@ -272,7 +289,9 @@ void WriteCostsJson(const CacheGain& gain, const Costs& costs,
           .Key("cap")
           .Double(entry.second.cap)
           .Key("rank")
-          .Double(entry.second.rank);
+          .Double(entry.second.rank)
+          .Key("primary")
+          .String(CostName(entry.second.primary));
     }
     json->EndObject();
   }

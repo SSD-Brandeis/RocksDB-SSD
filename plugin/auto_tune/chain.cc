@@ -250,7 +250,8 @@ class ChainTuning : public Tuning {
     }
     std::map<std::string, GroupCost> costs;
     if (options_.group_order == "costs") {
-      s = WindowCosts(window, live, *baseline, space, &costs, json);
+      s = WindowCosts(window, live, *baseline, objective, space, &costs,
+                      json);
       if (!s.ok()) {
         return s;
       }
@@ -335,7 +336,8 @@ class ChainTuning : public Tuning {
   // What each group of the space can act on in the baseline trial, from the
   // window's point reads and the live caches, compaction and flush slots.
   static Status WindowCosts(const Window& window, DB* live,
-                            const TrialResult& baseline, const Space& space,
+                            const TrialResult& baseline,
+                            const Objective& objective, const Space& space,
                             std::map<std::string, GroupCost>* groups,
                             JsonWriter* json) {
     CacheGain gain;
@@ -368,8 +370,9 @@ class ChainTuning : public Tuning {
     const DBImpl::BGJobLimits limits = DBImpl::GetBGJobLimits(
         db.max_background_flushes, db.max_background_compactions,
         db.max_background_jobs, true);
-    const Costs costs = MeasureCosts(baseline, gain, limits.max_compactions,
-                                     limits.max_flushes);
+    const Costs costs =
+        MeasureCosts(baseline, gain, objective.RepayNanos(baseline),
+                     limits.max_compactions, limits.max_flushes);
     *groups = GroupCosts(space, costs);
     json->Key("costs");
     WriteCostsJson(gain, costs, *groups, json);
