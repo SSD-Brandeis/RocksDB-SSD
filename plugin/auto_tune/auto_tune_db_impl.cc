@@ -6,6 +6,7 @@
 #include "plugin/auto_tune/change.h"
 #include "plugin/auto_tune/json.h"
 #include "plugin/auto_tune/methods/math/design.h"
+#include "plugin/auto_tune/space.h"
 #include "plugin/auto_tune/validate.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/metadata.h"
@@ -192,6 +193,10 @@ Status OpenAutoTuneDB(const Options& options, const AutoTuneOptions& tuning,
   }
   if (runner == nullptr) {
     return Status::InvalidArgument("no tuning given");
+  }
+  const Status ranges = CheckRanges(tuning.ranges);
+  if (!ranges.ok()) {
+    return ranges;
   }
   std::unique_ptr<DB> db;
   Status s = DB::Open(options, name, &db);

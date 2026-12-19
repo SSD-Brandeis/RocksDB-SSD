@@ -202,8 +202,8 @@ class ChainTuning : public Tuning {
         Prune(trials->current(), shape, machine, options_.prune_share);
     json->Key("pruning");
     pruning.WriteJson(json);
-    const Space space =
-        BuildSpace(pruning.kept, trials->current(), machine, policy);
+    Space space = BuildSpace(pruning.kept, trials->current(), machine, policy);
+    NarrowSpace(options_.ranges, &space);
     json->Key("space");
     space.WriteJson(json);
 

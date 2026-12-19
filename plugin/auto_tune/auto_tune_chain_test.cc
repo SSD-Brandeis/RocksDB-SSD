@@ -237,6 +237,111 @@ TEST(SpaceTest, DrawsParametersOnlyWithTheirFactory) {
   EXPECT_EQ(change, (Settings{{kWriteBufferSize, "4194304"}}));
 }
 
+TEST(SpaceTest, RangesMustNameALiveKnobAndFitIt) {
+  struct Case {
+    std::string knob;
+    AutoTuneRange range;
+    bool ok;
+  };
+  const std::vector<std::string> light = {"kNoCompression", "kLZ4Compression"};
+  const std::vector<Case> cases = {
+      {kBackgroundJobs, {2.0, 32.0, {}}, true},
+      {kCompression, {0.0, 0.0, light}, true},
+      {"DBOptions.no_such_knob", {1.0, 2.0, {}}, false},
+      {"DBOptions.use_direct_io_for_flush_and_compaction",
+       {0.0, 0.0, {"false", "true"}},
+       false},
+      {kBackgroundJobs, {0.0, 8.0, {}}, false},
+      {kBackgroundJobs, {2.0, 64.0, {}}, false},
+      {kBackgroundJobs, {8.0, 8.0, {}}, false},
+      {kBackgroundJobs, {0.0, 0.0, {"2", "4"}}, false},
+      {kCompression, {1.0, 2.0, {}}, false},
+      {kCompression, {0.0, 0.0, {"kNoCompression"}}, false},
+      {kCompression, {0.0, 0.0, {"kNoCompression", "kNoSuchCompression"}}, false},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.knob);
+    const Status s = CheckRanges({{c.knob, c.range}});
+    EXPECT_EQ(s.ok(), c.ok) << s.ToString();
+    if (!c.ok) {
+      EXPECT_TRUE(s.IsInvalidArgument());
+    }
+  }
+}
+
+TEST(SpaceTest, RangesNarrowTheDimensionsTheyName) {
+  const char* pinning =
+      "ColumnFamilyOptions.table_factory.BlockBasedTableOptions."
+      "metadata_cache_options.top_level_index_pinning";
+  const Settings current = Defaults();
+  const Machine machine = UnknownMachine();
+  const ValidationPolicy policy{false};
+  Space space = BuildSpace(
+      Knobs({kWriteBufferSize, kBackgroundJobs, kL0Trigger, pinning}), current,
+      machine, policy);
+  ASSERT_EQ(space.dimensions.size(), 4u);
+  const std::map<std::string, AutoTuneRange> ranges = {
+      {kWriteBufferSize, {33554432.0, 536870912.0, {}}},
+      {kBackgroundJobs, {2.0, 8.0, {}}},
+      {kL0Trigger, {2.0, 12.0, {}}},
+      {pinning, {0.0, 0.0, {"kAll", "kNone"}}},
+  };
+  ASSERT_OK(CheckRanges(ranges));
+  NarrowSpace(ranges, &space);
+  ASSERT_EQ(space.dimensions.size(), 4u);
+  for (const Dimension& dimension : space.dimensions) {
+    const std::string& name = dimension.knob->name;
+    SCOPED_TRACE(name);
+    EXPECT_TRUE(dimension.specials.empty());
+    if (name == pinning) {
+      EXPECT_EQ(dimension.levels, (std::vector<std::string>{"kNone", "kAll"}));
+      continue;
+    }
+    const AutoTuneRange& range = ranges.at(name);
+    EXPECT_EQ(dimension.low, range.low);
+    EXPECT_EQ(dimension.high, range.high);
+    EXPECT_EQ(dimension.log, name == kWriteBufferSize);
+  }
+
+  const uint64_t seed = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random64 random(seed);
+  for (int i = 0; i < 50; ++i) {
+    Settings change;
+    ASSERT_OK(DrawChange(space, current, machine, policy, 100, &random,
+                         &change));
+    for (const std::pair<const std::string, std::string>& knob : change) {
+      if (knob.first == pinning) {
+        EXPECT_TRUE(knob.second == "kNone" || knob.second == "kAll");
+        continue;
+      }
+      const AutoTuneRange& range = ranges.at(knob.first);
+      const double value = std::stod(knob.second);
+      EXPECT_GE(value, range.low) << knob.first;
+      EXPECT_LE(value, range.high) << knob.first;
+    }
+  }
+
+  Space single = BuildSpace(Knobs({pinning}), current, machine, policy);
+  ASSERT_EQ(single.dimensions.size(), 1u);
+  std::vector<std::string>& levels = single.dimensions[0].levels;
+  const std::vector<std::string>::iterator all =
+      std::find(levels.begin(), levels.end(), "kAll");
+  ASSERT_NE(all, levels.end());
+  levels.erase(all);
+  NarrowSpace({{pinning, {0.0, 0.0, {"kNone", "kAll"}}}}, &single);
+  EXPECT_TRUE(single.dimensions.empty());
+  EXPECT_TRUE(HasPair(single.fixed, pinning));
+
+  Space empty = BuildSpace(Knobs({kBackgroundJobs}), current, machine, policy);
+  ASSERT_EQ(empty.dimensions.size(), 1u);
+  empty.dimensions[0].high = 4.0;
+  NarrowSpace({{kBackgroundJobs, {8.0, 16.0, {}}}}, &empty);
+  EXPECT_TRUE(empty.dimensions.empty());
+  EXPECT_TRUE(HasPair(empty.fixed, kBackgroundJobs));
+}
+
 TEST(SpaceTest, DrawnChangesPassValidation) {
   const Settings current = Defaults();
   const Machine machine = UnknownMachine();

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,6 +33,14 @@ struct AutoTuneKnobRank {
   // +1 when a larger value (or true) helps, -1 when a smaller one (or false)
   // does, 0 unknown.
   int direction = 0;
+};
+
+// A narrower search range for one knob: [low, high] for a number, or some of
+// its choices ("false" and "true" for a boolean) as levels.
+struct AutoTuneRange {
+  double low = 0.0;
+  double high = 0.0;
+  std::vector<std::string> levels;
 };
 
 // Ranks the candidate knobs of a tuning for the "callback" selector, for
@@ -122,6 +131,13 @@ struct AutoTuneOptions {
   // Knobs the tuner searches: the selector's top ones. Zero means all; the
   // "all" selector always passes every knob.
   int top_knobs = 5;
+
+  // Narrower search ranges, by full knob name (for example
+  // "DBOptions.max_background_jobs"). A range lies inside the knob's own and
+  // leaves out its special values; levels are some of its choices. Opening
+  // fails on a knob that is not live or a range that does not fit it. A knob
+  // a tuning does not search is ignored.
+  std::map<std::string, AutoTuneRange> ranges;
 
   // A branch of the knob tree is dropped when its share of the window is
   // below this: reads by their share of the baseline trial's time, writes by

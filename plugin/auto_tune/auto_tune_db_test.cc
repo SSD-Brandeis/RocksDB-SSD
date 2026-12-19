@@ -512,6 +512,10 @@ TEST_F(AutoTuneDBTest, InvalidOptionsAreRefused) {
   tuning_.max_tunings_per_phase = -1;
   EXPECT_TRUE(AutoTuneDB::Open(options_, tuning_, dbname_, &db)
                   .IsInvalidArgument());
+  tuning_.max_tunings_per_phase = 0;
+  tuning_.ranges["DBOptions.max_background_jobs"] = AutoTuneRange{2.0, 64.0, {}};
+  EXPECT_TRUE(AutoTuneDB::Open(options_, tuning_, dbname_, &db)
+                  .IsInvalidArgument());
 }
 
 TEST(GateTest, HoldWaitsForRequestsInside) {

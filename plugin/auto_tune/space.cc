@@ -265,6 +265,23 @@ void Space::WriteJson(JsonWriter* json) const {
     json->String(dimension.knob->name);
   }
   json->EndArray();
+  json->Key("bounds").BeginObject();
+  for (const Dimension& dimension : dimensions) {
+    json->Key(dimension.knob->name).BeginObject();
+    if (!dimension.levels.empty()) {
+      json->Key("levels").BeginArray();
+      for (const std::string& level : dimension.levels) {
+        json->String(level);
+      }
+      json->EndArray();
+    } else {
+      json->Key("low").Double(dimension.low);
+      json->Key("high").Double(dimension.high);
+      json->Key("log").Bool(dimension.log);
+    }
+    json->EndObject();
+  }
+  json->EndObject();
   json->Key("fixed");
   WritePairs(fixed, json);
   json->Key("excluded");
@@ -351,6 +368,100 @@ Space BuildSpace(const std::vector<const KnobInfo*>& knobs,
               return dx != dy ? dx < dy : x < y;
             });
   return space;
+}
+
+Status CheckRanges(const std::map<std::string, AutoTuneRange>& ranges) {
+  for (const std::pair<const std::string, AutoTuneRange>& entry : ranges) {
+    const std::string& name = entry.first;
+    const AutoTuneRange& range = entry.second;
+    const KnobInfo* knob = FindKnob(name);
+    if (knob == nullptr || !knob->live()) {
+      return Status::InvalidArgument(
+          "AutoTuneOptions::ranges names no live knob", name);
+    }
+    switch (knob->kind) {
+      case KnobKind::kInt:
+      case KnobKind::kFloat:
+        if (!range.levels.empty() || !(range.low < range.high)) {
+          return Status::InvalidArgument(
+              "AutoTuneOptions::ranges needs low < high for a number", name);
+        }
+        if (!knob->min.set || !knob->max.set || range.low < knob->min.value ||
+            range.high > knob->max.value) {
+          return Status::InvalidArgument(
+              "AutoTuneOptions::ranges goes outside the knob's range", name);
+        }
+        break;
+      case KnobKind::kBool:
+      case KnobKind::kChoice: {
+        const std::vector<std::string> allowed =
+            knob->kind == KnobKind::kBool
+                ? std::vector<std::string>{"false", "true"}
+                : knob->choices;
+        if (range.levels.size() < 2) {
+          return Status::InvalidArgument(
+              "AutoTuneOptions::ranges needs two or more levels for a choice",
+              name);
+        }
+        for (const std::string& level : range.levels) {
+          if (std::find(allowed.begin(), allowed.end(), level) ==
+              allowed.end()) {
+            return Status::InvalidArgument(
+                "AutoTuneOptions::ranges names a level the knob does not have",
+                name + "=" + level);
+          }
+        }
+        break;
+      }
+      case KnobKind::kList:
+      case KnobKind::kText:
+        return Status::InvalidArgument(
+            "AutoTuneOptions::ranges cannot narrow a list or text knob", name);
+    }
+  }
+  return Status::OK();
+}
+
+void NarrowSpace(const std::map<std::string, AutoTuneRange>& ranges,
+                 Space* space) {
+  std::vector<Dimension> kept;
+  for (Dimension& dimension : space->dimensions) {
+    const std::string& name = dimension.knob->name;
+    const std::map<std::string, AutoTuneRange>::const_iterator found =
+        ranges.find(name);
+    if (found == ranges.end()) {
+      kept.push_back(std::move(dimension));
+      continue;
+    }
+    const AutoTuneRange& range = found->second;
+    if (!dimension.levels.empty()) {
+      std::vector<std::string> levels;
+      for (const std::string& level : dimension.levels) {
+        if (std::find(range.levels.begin(), range.levels.end(), level) !=
+            range.levels.end()) {
+          levels.push_back(level);
+        }
+      }
+      if (levels.size() < 2) {
+        space->fixed.emplace_back(name, "the given range leaves one value");
+        continue;
+      }
+      dimension.levels = std::move(levels);
+    } else {
+      const double low = std::max(dimension.low, range.low);
+      const double high = std::min(dimension.high, range.high);
+      if (!(low < high)) {
+        space->fixed.emplace_back(name, "the given range is empty here");
+        continue;
+      }
+      dimension.low = low;
+      dimension.high = high;
+      dimension.log = low > 0 && high / low >= Dimension::kLogRatio;
+      dimension.specials.clear();
+    }
+    kept.push_back(std::move(dimension));
+  }
+  space->dimensions = std::move(kept);
 }
 
 Settings ChangeAt(const Space& space, const Settings& current,
